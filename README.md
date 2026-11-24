@@ -459,7 +459,7 @@ Good uses for manual repair:
 - Inspect logs from the broken system.
 - Rebuild the installed UKI manually.
 - Reinstall or remove packages from a chroot.
-- Fix `/etc/fstab`, `/etc/crypttab.initramfs`, or `/etc/cmdline.d/*`.
+- Fix `/etc/fstab`, `/etc/crypttab`, or `/etc/cmdline.d/*`.
 - Fix Secure Boot signatures with `sbctl`.
 - Copy files off the system before doing anything more destructive.
 
@@ -588,7 +588,7 @@ Reinstall does this:
 2. Select the installed disk, treat partition 1 as ESP and partition 2 as LUKS root, and unlock it.
 3. Verify the installer layout fingerprint: `@`, `@home`, and every always-preserved subvolume must exist, `@sbctl` must contain key material, and the ESP must mount. Anything else is not an installer-created system and the action refuses. Because the current root is retained, at least 16 GiB must be free on the Btrfs filesystem.
 4. Check network reachability, refresh `archlinux-keyring` in the rescue environment, and validate all package names — all before anything destructive.
-5. Ask the same questions as the fresh installer: Bluetooth/Thunderbolt toggles, hostname, timezone, username, and password. The LUKS boot unlock method is detected from the LUKS2 header (`systemd-tpm2`/`systemd-fido2` tokens, otherwise passphrase), never freely chosen: a wrong `crypttab.initramfs` on a token-only system is unbootable. No tokens are enrolled or wiped.
+5. Ask the same questions as the fresh installer: Bluetooth/Thunderbolt toggles, hostname, timezone, username, and password. The LUKS boot unlock method is detected from the LUKS2 header (`systemd-tpm2`/`systemd-fido2` tokens, otherwise passphrase), never freely chosen: a wrong `crypttab` on a token-only system is unbootable. No tokens are enrolled or wiped.
 6. Show the effective preserve and recreate sets and the detected boot unlock method, and require confirmation.
 7. Retire `@`, delete and recreate the recreate set (child subvolumes first), and mount the full target layout.
 8. Run `pacstrap` with the payload package selection, generate `fstab`, and regenerate the target configuration with the same code as the fresh installer, including Snapper with deferred `snap-pac`.
@@ -709,7 +709,7 @@ Boot-related installed paths:
 /etc/cmdline.d/iommu.conf
 /etc/cmdline.d/filesystem.conf     root device, filesystem type, and @ subvolume
 /etc/cmdline.d/lockdown.conf       always installed for lockdown=integrity
-/etc/crypttab.initramfs            generated during install for the chosen unlock method
+/etc/crypttab                      generated during install for the chosen unlock method
 /etc/mkinitcpio.conf
 /etc/mkinitcpio.d/linux.preset
 /etc/fwupd/fwupd.conf              configured for custom Secure Boot keys

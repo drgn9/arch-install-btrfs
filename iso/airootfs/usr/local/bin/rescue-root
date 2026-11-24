@@ -344,7 +344,7 @@ verify_home_ownership() {
 }
 
 # The reinstalled system must unlock with what the LUKS2 header actually
-# contains; a wrong crypttab.initramfs on a token-only system is unbootable,
+# contains; a wrong crypttab on a token-only system is unbootable,
 # so the method is detected, never freely chosen.
 detect_enrolled_unlock_method() {
     local luks_dump chosen
