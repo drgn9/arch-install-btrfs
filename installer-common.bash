@@ -171,6 +171,11 @@ install_user_settings() {
                 "$SETTINGS_DIR/user/$config" "$user_home/$config"
         fi
     done
+
+    # Always replaces the file: the stock one from /etc/skel does not start
+    # the niri session at login.
+    install -m 0644 -o "$user_uid" -g "$user_gid" \
+        "$SETTINGS_DIR/user/.bash_profile" "$user_home/.bash_profile"
 }
 
 collect_selected_packages() {

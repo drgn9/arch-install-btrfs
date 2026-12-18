@@ -257,7 +257,7 @@ settings/network/      networkd, resolved, iwd, nftables, and network sysctls
 settings/power/        sleep and zram policy
 settings/security/     AppArmor, coredumps, kernel sysctls, and module policy
 settings/optional/     files installed only when a prompt asks for them (Bluetooth and Thunderbolt blocks)
-settings/user/         home-relative niri and mango configuration defaults
+settings/user/         home-relative niri and mango configuration defaults and .bash_profile
 ```
 
 Each system `settings/<subsystem>/` directory is a partial root filesystem. For example:
@@ -278,6 +278,12 @@ the account, the installer copies `.config/niri/config.kdl` and
 permissions of `0644` for files and `0755` for newly created directories.
 Existing configuration files and symlinks are kept, including during rescue
 reinstallation with a preserved home directory.
+
+The installer also writes `.bash_profile`, which adds `~/.local/bin` to `PATH`,
+starts the niri session after a login on the first console, and loads
+`~/.bashrc`. Unlike the configuration files, it always replaces an existing
+`.bash_profile`, including during rescue reinstallation with a preserved home
+directory.
 
 ### Add a Backup FIDO2 Key
 
