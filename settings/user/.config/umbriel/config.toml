@@ -1,0 +1,105 @@
+# Minimal umbriel config installed by the Arch install script, as
+# ~/.config/umbriel/config.toml. Just enough to use the machine before the
+# desktop dotfiles are bootstrapped. The dotfiles bootstrap replaces this file
+# (stow backs it up to ~/.dotfiles-backup/).
+# Needs: umbriel, noctalia, foot, udiskie. Start from a TTY with start-umbriel.
+# Press Mod+Shift+/ for all key bindings. Check edits: umbriel config validate
+
+# Before the dotfiles there are no systemd units yet, so umbriel starts these.
+[general]
+autostart = ["noctalia", "udiskie --tray --no-automount"]
+
+# Outputs are auto-detected; umbriel picks a sensible scale on its own.
+
+[input.keyboard]
+numlock_toggle = true
+
+[input.touchpad]
+tap = true
+natural_scroll = true
+
+[layout]
+gap = 12
+
+[layout.scrolling]
+default_extent_fraction = 0.5
+center_underfull_strip = false     # start from the left edge, like niri
+
+[colors.border]
+focused = "#7aa2f7ff"
+unfocused = "#24283bff"
+
+# Lid closed: lock only (suspend is disabled in the kernel).
+[events]
+lid_close = "noctalia msg session lock"
+
+# Defining [keybinds] replaces umbriel's built-in set. Same keys as the full dotfiles.
+[keybinds]
+"Mod+Shift+Slash" = "cheatsheet-toggle"
+"Mod+O" = { action = "overview-toggle", repeat = false }
+
+# Apps and shell
+"Mod+Shift+Return" = "spawn foot"
+"Mod+P" = "spawn noctalia msg panel-toggle launcher"
+"Mod+S" = "spawn noctalia msg panel-toggle control-center"
+"Mod+V" = "spawn noctalia msg panel-toggle clipboard"
+"Mod+Comma" = "spawn noctalia msg settings-toggle"
+"Mod+backslash" = "spawn noctalia msg session lock"
+"Mod+Shift+backslash" = "spawn noctalia msg panel-toggle session"
+"Mod+Shift+I" = "spawn foot impala"
+
+# Escape hatches in case Noctalia is not running
+"Mod+Shift+N" = "spawn noctalia"
+"Mod+Shift+E" = "session-quit"
+
+# Screenshots (Noctalia's tool; umbriel has none built in)
+"Print" = "spawn noctalia msg screenshot-region"
+"Ctrl+Print" = "spawn noctalia msg screenshot-fullscreen"
+"Alt+Print" = "spawn noctalia msg screenshot-window"
+
+# Media keys (Noctalia shows an OSD)
+"XF86AudioRaiseVolume" = { action = "spawn noctalia msg volume-up 10", allow_when_locked = true }
+"XF86AudioLowerVolume" = { action = "spawn noctalia msg volume-down 10", allow_when_locked = true }
+"XF86AudioMute" = { action = "spawn noctalia msg volume-mute", allow_when_locked = true }
+"XF86AudioMicMute" = { action = "spawn noctalia msg mic-mute", allow_when_locked = true }
+"XF86MonBrightnessUp" = { action = "spawn noctalia msg brightness-up all", allow_when_locked = true }
+"XF86MonBrightnessDown" = { action = "spawn noctalia msg brightness-down all", allow_when_locked = true }
+
+# Windows
+"Mod+Shift+C" = { action = "window-close", repeat = false }
+"Mod+F" = { action = "window-toggle-floating", repeat = false }
+"Mod+M" = { action = "window-toggle-maximize", repeat = false }
+"Mod+Shift+M" = { action = "window-toggle-fullscreen", repeat = false }
+"Mod+R" = "window-cycle-primary-extent"
+"Mod+Minus" = "window-modify-primary-extent -0.1"
+"Mod+Equal" = "window-modify-primary-extent +0.1"
+
+"Mod+H" = "window-focus-left"
+"Mod+J" = "window-focus-or-workspace-down"
+"Mod+K" = "window-focus-or-workspace-up"
+"Mod+L" = "window-focus-right"
+"Mod+Shift+H" = "column-move-left"
+"Mod+Shift+J" = "window-move-or-workspace-down"
+"Mod+Shift+K" = "window-move-or-workspace-up"
+"Mod+Shift+L" = "column-move-right"
+
+# Monitors
+"Mod+Left" = "output-focus-left"
+"Mod+Right" = "output-focus-right"
+"Mod+Shift+Left" = "column-move-to-output-left"
+"Mod+Shift+Right" = "column-move-to-output-right"
+
+# Workspaces
+"Mod+1" = "workspace-switch --index 1"
+"Mod+2" = "workspace-switch --index 2"
+"Mod+3" = "workspace-switch --index 3"
+"Mod+4" = "workspace-switch --index 4"
+"Mod+5" = "workspace-switch --index 5"
+"Mod+Shift+1" = "window-move-to-workspace --index 1"
+"Mod+Shift+2" = "window-move-to-workspace --index 2"
+"Mod+Shift+3" = "window-move-to-workspace --index 3"
+"Mod+Shift+4" = "window-move-to-workspace --index 4"
+"Mod+Shift+5" = "window-move-to-workspace --index 5"
+
+# Escape hatch if an app inhibits shortcuts
+"Mod+Escape" = { action = "shortcuts-inhibit-toggle", allow_when_inhibited = true, repeat = false }

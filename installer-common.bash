@@ -157,13 +157,13 @@ install_user_settings() {
     user_uid=$(target_chroot id -u "$username")
     user_gid=$(target_chroot id -g "$username")
 
-    for directory in .config .config/niri .config/mango; do
+    for directory in .config .config/niri .config/umbriel; do
         if [[ ! -d "$user_home/$directory" ]]; then
             install -d -m 0755 -o "$user_uid" -g "$user_gid" "$user_home/$directory"
         fi
     done
 
-    for config in .config/niri/config.kdl .config/mango/config.conf; do
+    for config in .config/niri/config.kdl .config/umbriel/config.toml; do
         # Keep existing user configuration when rescue reinstall preserves home,
         # including symlinks whose targets may currently be unavailable.
         if [[ ! -e "$user_home/$config" && ! -L "$user_home/$config" ]]; then
