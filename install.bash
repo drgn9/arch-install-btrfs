@@ -96,51 +96,85 @@ preflight_validate_rescue_uki() {
     fi
 }
 
+# Device option ROMs are checked against the Secure Boot database and are
+# normally signed by Microsoft, so a machine that carries one must keep
+# Microsoft's keys. Drivers stored in the firmware itself (FvVol paths) are
+# not checked against it. Passes only when this boot's TPM event log decodes
+# and every pre-boot driver in it came from the firmware; otherwise prints
+# the reason and fails. The log only covers the hardware attached during
+# this boot.
+firmware_has_no_option_roms() {
+    local log=${1:-/sys/kernel/security/tpm0/binary_bios_measurements} decoded
+
+    if [[ ! -r "$log" ]]; then
+        echo "the firmware TPM event log is not available"
+        return 1
+    fi
+    if ! decoded=$(tpm2_eventlog "$log" 2>/dev/null); then
+        echo "the firmware TPM event log could not be decoded"
+        return 1
+    fi
+    awk '
+        function close_event() {
+            if (driver && path !~ /^["\047]?FvVol\(/) {
+                foreign++
+                if (first == "") first = (path == "" ? "origin not recorded" : path)
+            }
+            driver = 0; path = ""
+        }
+        /^- EventNum:/ { close_event(); events++ }
+        /EventType: EV_EFI_(BOOT|RUNTIME)_SERVICES_DRIVER/ { driver = 1 }
+        /^ +DevicePath:/ { path = $0; sub(/^ +DevicePath: */, "", path) }
+        END {
+            close_event()
+            if (events == 0) {
+                print "the firmware TPM event log could not be decoded"
+                exit 1
+            }
+            if (foreign > 0) {
+                printf "%d pre-boot driver(s) could not be traced to the firmware itself and may be device option ROMs (first: %s)\n", foreign, first
+                exit 1
+            }
+        }
+    ' <<<"$decoded"
+}
+
 # Fresh-install-only steps: rescue UKI copy, LUKS token enrollment, and
 # Secure Boot key creation/enrollment. Rescue reinstall keeps the rescue UKI,
 # tokens, and keys that already exist.
 enroll_unlock_and_secure_boot() {
     install -D -m 0644 "$RESCUE_UKI_SOURCE" "/mnt$RESCUE_UKI_TARGET"
 
-    if [[ "$unlock_method" != "passphrase" ]]; then
+    if [[ "$unlock_method" == fido2 ]]; then
         show_section "LUKS Token Enrollment"
+        show_action "Action required: insert FIDO2 key" \
+            "Insert your FIDO2 key now." \
+            "Press Enter when the key is ready."
+        read -r
+        show_action "Action required: LUKS passphrase" \
+            "When asked for the existing LUKS passphrase," \
+            "enter the password for $username." \
+            "The password slot remains available as a fallback." \
+            "Remove it after enrolling and testing a backup FIDO2 key."
+        target_chroot systemd-cryptenroll "$root_part" \
+            --fido2-device=auto \
+            --fido2-with-client-pin=yes \
+            --fido2-credential-algorithm=eddsa
+        show_success "FIDO2 + PIN enrolled for LUKS unlock; passphrase fallback retained."
     fi
-
-    case "$unlock_method" in
-        tpm2)
-            show_action "Action required: TPM2 + PIN" \
-                "When asked for the existing LUKS passphrase," \
-                "enter the password for $username." \
-                "The password slot remains available as a fallback."
-            target_chroot systemd-cryptenroll "$root_part" \
-                --tpm2-device=auto \
-                --tpm2-with-pin=yes \
-                --tpm2-pcrs=
-            show_success "TPM2 + PIN enrolled for LUKS unlock; passphrase fallback retained."
-            ;;
-        fido2)
-            show_action "Action required: insert FIDO2 key" \
-                "Insert your FIDO2 key now." \
-                "Press Enter when the key is ready."
-            read -r
-            show_action "Action required: LUKS passphrase" \
-                "When asked for the existing LUKS passphrase," \
-                "enter the password for $username." \
-                "The password slot remains available as a fallback." \
-                "Remove it after enrolling and testing a backup FIDO2 key."
-            target_chroot systemd-cryptenroll "$root_part" \
-                --fido2-device=auto \
-                --fido2-with-client-pin=yes \
-                --fido2-credential-algorithm=eddsa
-            show_success "FIDO2 + PIN enrolled for LUKS unlock; passphrase fallback retained."
-            ;;
-    esac
 
     show_section "Secure Boot Enrollment"
     # Setup Mode was verified before any disk work; enroll-keys fails if the
     # firmware has left it since.
     target_chroot sbctl create-keys
-    target_chroot sbctl enroll-keys -m
+    if [[ "$secure_boot_keys" == own ]]; then
+        # sbctl's own option ROM check also counts drivers stored in the
+        # firmware, so it refuses even after firmware_has_no_option_roms
+        # passed; the flag skips only that check.
+        target_chroot sbctl enroll-keys --yes-this-might-brick-my-machine
+    else
+        target_chroot sbctl enroll-keys -m
+    fi
     install_and_sign_boot_manager
 
     finalize_target_dns
@@ -151,13 +185,8 @@ show_header "Arch Linux Installer" "LUKS · Btrfs · UKI · systemd-boot"
 loadkeys "$kblayout" || show_warn "Could not load keymap $kblayout (no console access?); continuing"
 
 show_section "LUKS Unlock"
-unlock_choices=("FIDO2 + PIN" "Passphrase only")
-if [[ -c /dev/tpmrm0 ]]; then
-    unlock_choices=("TPM2 + PIN" "${unlock_choices[@]}")
-fi
-unlock_method_label=$(gum choose --header "Select mandatory LUKS unlock method:" "${unlock_choices[@]}")
+unlock_method_label=$(gum choose --header "Select mandatory LUKS unlock method:" "FIDO2 + PIN" "Passphrase only")
 case "$unlock_method_label" in
-    "TPM2 + PIN") unlock_method=tpm2 ;;
     "FIDO2 + PIN") unlock_method=fido2 ;;
     "Passphrase only") unlock_method=passphrase ;;
 esac
@@ -169,6 +198,32 @@ if [[ "$setup_mode" != "1" ]]; then
     exit 1
 fi
 show_info "Secure Boot setup is mandatory and firmware Setup Mode is enabled"
+if option_rom_reason=$(firmware_has_no_option_roms); then
+    show_info "Checked the firmware boot log: this machine can start with only your private Secure Boot keys"
+    show_note "Which Secure Boot keys should this machine trust?" \
+        "Your private keys only (stricter)" \
+        "Only this system and its rescue image can start. Windows, other" \
+        "Linux systems and most bootable USB sticks are refused until you" \
+        "turn Secure Boot off in firmware setup." \
+        "" \
+        "Your private keys and Microsoft's" \
+        "Those can start too, because Microsoft has signed them."
+    secure_boot_keys_label=$(gum choose --header "Select Secure Boot keys to enroll:" "Your private keys only" "Your private keys and Microsoft's")
+else
+    show_action "Microsoft Secure Boot keys required" \
+        "This machine cannot be confirmed to start with only your private" \
+        "keys:" \
+        "$option_rom_reason." \
+        "" \
+        "Microsoft's keys will be enrolled alongside your private keys." \
+        "Enrolling only your private keys could leave the machine unable to" \
+        "start."
+    secure_boot_keys_label="Your private keys and Microsoft's"
+fi
+case "$secure_boot_keys_label" in
+    "Your private keys only") secure_boot_keys=own ;;
+    "Your private keys and Microsoft's") secure_boot_keys=microsoft ;;
+esac
 show_info "Kernel lockdown integrity mode is mandatory"
 
 prompt_system_settings
@@ -200,6 +255,7 @@ ui_box "$UI_BLUE" "" \
     "Target disk:     $target_disk" \
     "Block discard:   $wipe_mode" \
     "Unlock method:   $unlock_method_label" \
+    "Secure Boot:     $secure_boot_keys_label" \
     "Bluetooth off:   $disable_bluetooth" \
     "Thunderbolt off: $disable_thunderbolt" \
     "Hostname:        $hostname" \

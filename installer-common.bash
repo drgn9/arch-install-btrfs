@@ -294,7 +294,6 @@ configure_target_system() {
     sed -Ei 's/^#(Color)$/\1\nILoveCandy/;s/^#(ParallelDownloads).*/\1 = 10/' /mnt/etc/pacman.conf
 
     case "$unlock_method" in
-        tpm2) crypt_options="tpm2-device=auto,x-systemd.device-timeout=0" ;;
         fido2) crypt_options="fido2-device=auto,x-systemd.device-timeout=30" ;;
         passphrase) crypt_options="x-systemd.device-timeout=0" ;;
     esac

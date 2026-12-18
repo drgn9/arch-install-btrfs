@@ -100,12 +100,12 @@ select_target() {
     if cryptsetup isLuks "$root_part"; then
         show_section "Unlock Root"
         unlock=$(gum choose --header "How do you want to unlock $root_part?" \
-            'FIDO2 or TPM2 token (with PIN)' \
+            'FIDO2 key (with PIN)' \
             'Passphrase or recovery key')
-        if [[ "$unlock" == 'FIDO2 or TPM2 token (with PIN)' ]]; then
-            show_action "Action required: security token" \
-                "Insert your FIDO2 key if you use one." \
-                "The next prompt asks for your token PIN."
+        if [[ "$unlock" == 'FIDO2 key (with PIN)' ]]; then
+            show_action "Action required: FIDO2 key" \
+                "Insert your FIDO2 key." \
+                "The next prompt asks for its PIN."
             cryptsetup open --token-only "$root_part" cryptroot
         else
             show_action "Action required: LUKS unlock" \
@@ -347,27 +347,19 @@ verify_home_ownership() {
 # contains; a wrong crypttab on a token-only system is unbootable,
 # so the method is detected, never freely chosen.
 detect_enrolled_unlock_method() {
-    local luks_dump chosen
-    local -a token_types
+    local luks_dump
 
     show_section "Boot Unlock Method"
     luks_dump=$(cryptsetup luksDump "$root_part") || die "Could not read the LUKS header on $root_part."
-    mapfile -t token_types < <(grep -oE 'systemd-(tpm2|fido2)' <<<"$luks_dump" | sort -u)
-
-    case "${#token_types[@]}" in
-        0)
-            unlock_method=passphrase
-            show_info 'No TPM2 or FIDO2 tokens are enrolled; boot unlock uses the passphrase.'
-            ;;
-        1)
-            [[ "${token_types[0]}" == systemd-tpm2 ]] && unlock_method=tpm2 || unlock_method=fido2
-            show_info "Detected enrolled LUKS unlock method: $unlock_method"
-            ;;
-        *)
-            chosen=$(printf '%s\n' "${token_types[@]}" | gum choose --header 'Multiple token types are enrolled. Select the boot unlock method:')
-            [[ "$chosen" == systemd-tpm2 ]] && unlock_method=tpm2 || unlock_method=fido2
-            ;;
-    esac
+    if grep -q 'systemd-fido2' <<<"$luks_dump"; then
+        unlock_method=fido2
+        show_info 'A FIDO2 key is enrolled; boot unlock uses FIDO2 + PIN.'
+    elif grep -q 'systemd-tpm2' <<<"$luks_dump"; then
+        die "$root_part unlocks with a TPM2 enrollment, which this installer does not support. Nothing was changed."
+    else
+        unlock_method=passphrase
+        show_info 'No FIDO2 key is enrolled; boot unlock uses the passphrase.'
+    fi
 }
 
 reinstall_preserving_state() {

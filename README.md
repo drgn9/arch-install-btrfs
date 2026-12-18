@@ -13,7 +13,7 @@ This installer creates one Arch Linux system with:
 - One installed kernel: `linux`.
 - Unified Kernel Images (Type #2) booted through a signed `systemd-boot` boot menu.
 - No GRUB, shim, or Type #1 loader entries.
-- Mandatory LUKS root encryption with selectable passphrase-only, TPM2 + PIN, or FIDO2 + PIN unlock.
+- Mandatory LUKS root encryption with selectable FIDO2 + PIN or passphrase-only unlock.
 - Mandatory Secure Boot setup with `sbctl`.
 - Mandatory kernel lockdown in integrity mode.
 - Default-deny nftables host firewall with selectable persistent profiles.
@@ -54,6 +54,8 @@ boot custom ISO
 Secure Boot model:
 
 - Firmware must already be in Secure Boot Setup Mode before the installer runs.
+- The installer reads the firmware's TPM event log before any disk work. If every pre-boot driver in it came from the firmware itself (no device option ROMs), it asks whether to enroll only your private keys or your private keys plus Microsoft's. If the log is unavailable, cannot be decoded, or shows a driver from a device, it tells you that Microsoft's keys are required and why, and enrolls them alongside yours without asking. The Installation Summary shows the result. The log only covers hardware attached while the installer was booted.
+- With only your private keys enrolled, nothing signed by Microsoft boots while Secure Boot is on: no Windows, no shim-based distribution, no Microsoft-signed USB media.
 - The installer creates `sbctl` keys, enrolls them, and signs the `systemd-bootx64.efi` source (which `bootctl` copies to the ESP), `arch-linux.efi`, and `arch-rescue.efi`. A failed signature stops the install.
 - `fwupd` is configured for custom Secure Boot keys with `/usr/lib/fwupd/efi/fwupdx64.efi.signed` and `DisableShimForSecureBoot=true`.
 - Secure Boot private keys remain on the installed system under `/var/lib/sbctl`, which is mounted from the `@sbctl` Btrfs subvolume.
@@ -146,7 +148,7 @@ Fixed security policy:
 
 Installer prompts:
 
-- LUKS unlock method: passphrase-only, TPM2 + PIN, or FIDO2 + PIN.
+- LUKS unlock method: FIDO2 + PIN or passphrase-only.
 - Disable Bluetooth: yes/no.
 - Disable Thunderbolt: yes/no.
 - Hostname.
@@ -158,7 +160,6 @@ Installer prompts:
 LUKS unlock behavior:
 
 - Passphrase-only installs keep the passphrase unlock method.
-- TPM2 + PIN installs retain the initial LUKS passphrase alongside the TPM2 enrollment. When enrollment asks for the existing LUKS passphrase, enter the install user's password. Either that passphrase or the TPM2 PIN can unlock the drive afterwards, so a cleared or replaced TPM does not lock you out. Changing the account password later does not change the LUKS passphrase.
 - FIDO2 + PIN installs retain the initial LUKS passphrase alongside the enrolled token. When enrollment asks for the existing LUKS passphrase, enter the install user's password. Either that passphrase or the YubiKey and its PIN can unlock the drive afterwards. Changing the account password later does not change the LUKS passphrase. See [Add a Backup FIDO2 Key](#add-a-backup-fido2-key) to enroll a second key using one USB port, test both keys, and optionally remove the password fallback.
 
 Secure Boot requirement:
@@ -405,7 +406,7 @@ If the installed system still boots and one pacman transaction caused the proble
 
 Use `rescue-root` when you need an offline repair environment or when the running system is too broken to trust.
 
-Rescue still requires a valid LUKS unlock method. It cannot bypass encryption. Passphrase-only installations can use their LUKS passphrase. FIDO2 and TPM2 installations can use the enrolled token and PIN or the retained initial LUKS passphrase, unless you removed that password slot yourself after installation. Enroll and test backup unlock methods before you need rescue.
+Rescue still requires a valid LUKS unlock method. It cannot bypass encryption. Passphrase-only installations can use their LUKS passphrase. FIDO2 installations can use an enrolled key and its PIN or the retained initial LUKS passphrase, unless you removed that password slot yourself after installation. Enroll and test backup unlock methods before you need rescue.
 
 Installed rescue UKI entry points:
 
@@ -445,7 +446,7 @@ partition 1 -> ESP
 partition 2 -> LUKS+Btrfs root
 ```
 
-After selecting the disk, choose either token unlock for the enrolled TPM2/FIDO2 method or passphrase/recovery-key unlock for a retained or separately enrolled credential.
+After selecting the disk, choose either FIDO2 key unlock or passphrase/recovery-key unlock for a retained or separately enrolled credential.
 
 It refuses to continue if `/mnt` is already mounted or `/dev/mapper/cryptroot` already exists, because that usually means a previous rescue attempt was not cleaned up.
 
@@ -588,7 +589,7 @@ Reinstall does this:
 2. Select the installed disk, treat partition 1 as ESP and partition 2 as LUKS root, and unlock it.
 3. Verify the installer layout fingerprint: `@`, `@home`, and every always-preserved subvolume must exist, `@sbctl` must contain key material, and the ESP must mount. Anything else is not an installer-created system and the action refuses. Because the current root is retained, at least 16 GiB must be free on the Btrfs filesystem.
 4. Check network reachability, refresh `archlinux-keyring` in the rescue environment, and validate all package names — all before anything destructive.
-5. Ask the same questions as the fresh installer: Bluetooth/Thunderbolt toggles, hostname, timezone, username, and password. The LUKS boot unlock method is detected from the LUKS2 header (`systemd-tpm2`/`systemd-fido2` tokens, otherwise passphrase), never freely chosen: a wrong `crypttab` on a token-only system is unbootable. No tokens are enrolled or wiped.
+5. Ask the same questions as the fresh installer: Bluetooth/Thunderbolt toggles, hostname, timezone, username, and password. The LUKS boot unlock method is detected from the LUKS2 header (a `systemd-fido2` token, otherwise passphrase), never freely chosen: a wrong `crypttab` on a token-only system is unbootable. A disk that carries only a TPM2 enrollment is refused. No tokens are enrolled or wiped.
 6. Show the effective preserve and recreate sets and the detected boot unlock method, and require confirmation.
 7. Retire `@`, delete and recreate the recreate set (child subvolumes first), and mount the full target layout.
 8. Run `pacstrap` with the payload package selection, generate `fstab`, and regenerate the target configuration with the same code as the fresh installer, including Snapper with deferred `snap-pac`.
