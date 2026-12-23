@@ -166,6 +166,7 @@ Secure Boot requirement:
 
 - Firmware must be in Secure Boot Setup Mode before running the installer.
 - If Setup Mode is not enabled, the installer stops before destructive disk work.
+- Some firmware leaves `KEK` and `db` in place even in Setup Mode. Immediately before enrollment, the installer rechecks Setup Mode and temporarily clears the Linux immutable flag on just those variables if needed. It restores the flags even if `sbctl` fails.
 
 Disk layout:
 

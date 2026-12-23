@@ -139,6 +139,41 @@ firmware_has_no_option_roms() {
     ' <<<"$decoded"
 }
 
+require_secure_boot_setup_mode() {
+    local var=/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c
+    local setup_mode
+    if ! setup_mode=$(od -An -t u1 -j4 -N1 "$var" | tr -d ' ') || [[ "$setup_mode" != 1 ]]; then
+        show_error "Cannot confirm Secure Boot Setup Mode. Check the firmware Secure Boot settings."
+        exit 1
+    fi
+}
+
+# Setup Mode can leave KEK and db present but immutable in efivarfs. Only
+# unlock those exact variables, and restore their flags even if sbctl fails.
+enroll_secure_boot_keys() (
+    trap - ERR  # The parent handles installation cleanup if this subshell fails.
+    local var attrs
+    local -a relock=()
+
+    require_secure_boot_setup_mode
+    trap 'for var in "${relock[@]}"; do
+        chattr +i "$var" || show_warn "Could not restore the immutable flag on $var"
+    done' EXIT
+
+    for var in /sys/firmware/efi/efivars/KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c \
+               /sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f; do
+        [[ -e "$var" ]] || continue
+        attrs=$(lsattr -d "$var")
+        if [[ "${attrs%% *}" == *i* ]]; then
+            show_info "Temporarily clearing the immutable flag on ${var##*/}"
+            relock+=("$var")
+            chattr -i "$var"
+        fi
+    done
+
+    target_chroot sbctl enroll-keys "$@"
+)
+
 # Fresh-install-only steps: rescue UKI copy, LUKS token enrollment, and
 # Secure Boot key creation/enrollment. Rescue reinstall keeps the rescue UKI,
 # tokens, and keys that already exist.
@@ -164,16 +199,14 @@ enroll_unlock_and_secure_boot() {
     fi
 
     show_section "Secure Boot Enrollment"
-    # Setup Mode was verified before any disk work; enroll-keys fails if the
-    # firmware has left it since.
     target_chroot sbctl create-keys
     if [[ "$secure_boot_keys" == own ]]; then
         # sbctl's own option ROM check also counts drivers stored in the
         # firmware, so it refuses even after firmware_has_no_option_roms
         # passed; the flag skips only that check.
-        target_chroot sbctl enroll-keys --yes-this-might-brick-my-machine
+        enroll_secure_boot_keys --yes-this-might-brick-my-machine
     else
-        target_chroot sbctl enroll-keys -m
+        enroll_secure_boot_keys -m
     fi
     install_and_sign_boot_manager
 
@@ -192,11 +225,7 @@ case "$unlock_method_label" in
 esac
 
 show_section "Secure Boot"
-setup_mode=$(od -An -t u1 -j4 -N1 /sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | tr -d ' ')
-if [[ "$setup_mode" != "1" ]]; then
-    show_error "Secure Boot Setup Mode is not enabled. Clear firmware Secure Boot keys and re-run the installer."
-    exit 1
-fi
+require_secure_boot_setup_mode
 show_info "Secure Boot setup is mandatory and firmware Setup Mode is enabled"
 if option_rom_reason=$(firmware_has_no_option_roms); then
     show_info "Checked the firmware boot log: this machine can start with only your private Secure Boot keys"
