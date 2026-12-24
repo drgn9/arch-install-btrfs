@@ -24,6 +24,16 @@ if [[ ! -d /sys/firmware/efi/efivars ]]; then
     exit 1
 fi
 
+if findmnt -rn /mnt >/dev/null 2>&1; then
+    show_error "/mnt is already mounted. Unmount it before running the installer."
+    exit 1
+fi
+
+if [[ -e /dev/mapper/cryptroot ]]; then
+    show_error "An installer mapper already exists. Close cryptroot before running."
+    exit 1
+fi
+
 ensure_network() {
     if have_network; then
         show_info "Internet connection OK"
@@ -63,26 +73,31 @@ cleanup() {
 trap 'cleanup "$LINENO" "$BASH_COMMAND" "$?"' ERR
 trap 'cleanup "$LINENO" "interrupted" 130' INT TERM
 
-device_has_mounts() {
-    lsblk --noheadings --output MOUNTPOINTS "$1" | grep -q '[^[:space:]]'
-}
-
 validate_disk_target() {
     local device_path=$1
-    local device_type
+    local device_type mountpoints
 
     if [[ ! -b "$device_path" ]]; then
         show_error "$device_path is not a block device"
         return 1
     fi
 
-    device_type=$(lsblk --noheadings --output TYPE "$device_path" | head -n 1 | tr -d '[:space:]')
+    if ! device_type=$(lsblk --nodeps --noheadings --output TYPE "$device_path"); then
+        show_error "Could not determine device type for $device_path"
+        return 1
+    fi
+
     if [[ "$device_type" != "disk" ]]; then
         show_error "$device_path is not a disk"
         return 1
     fi
 
-    if device_has_mounts "$device_path"; then
+    if ! mountpoints=$(lsblk --noheadings --output MOUNTPOINTS "$device_path"); then
+        show_error "Could not inspect mount points on $device_path"
+        return 1
+    fi
+
+    if [[ "$mountpoints" =~ [^[:space:]] ]]; then
         show_error "$device_path or one of its partitions is mounted"
         return 1
     fi
@@ -300,16 +315,6 @@ fi
 
 if gum confirm "Review/delete existing EFI firmware boot entries before install?"; then
     manage_efi_boot_entries
-fi
-
-if findmnt -rn /mnt >/dev/null 2>&1; then
-    show_error "/mnt is already mounted. Unmount it before running the installer."
-    exit 1
-fi
-
-if [[ -e /dev/mapper/cryptroot ]]; then
-    show_error "An installer mapper already exists. Close cryptroot before running."
-    exit 1
 fi
 
 show_section "Disk Setup"
