@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 
-# Guided rescue entry point for systems installed by Arch New Installer.
-# It can either mount the installed system for manual repair or replace the
-# root subvolume (@) from an existing Snapper snapshot.
+# Mount the installed system for repair, restore @ from a Snapper snapshot,
+# or reinstall the OS while preserving selected subvolumes.
 
 set -Eeuo pipefail
 
@@ -57,8 +56,8 @@ cleanup_on_failure() {
         cryptsetup close cryptroot 2>/dev/null || true
     fi
     if [[ -n "$retired_root" ]]; then
-        show_warn "The previous root is retained as $retired_root. Re-running the reinstall action is safe."
-        show_warn "To go back to the previous root instead: from the Btrfs top level, delete the new @ and rename $retired_root to @, then choose Repair and run mkinitcpio -P in the chroot."
+        show_warn "The previous root is retained as $retired_root."
+        show_warn "After correcting the problem, retry reinstall. If layout validation fails, inspect the Btrfs top level and the retained root manually."
     fi
 }
 trap 'cleanup_on_failure "$?"' EXIT
@@ -276,19 +275,21 @@ replace_root_from_snapshot() {
 # --- Rescue reinstall -------------------------------------------------------
 
 preflight_verify_layout() {
-    local subvolume
+    local subvolume file
     local -a missing=()
 
     while read -r subvolume; do
-        [[ -d "/mnt/$subvolume" ]] || missing+=("$subvolume")
+        btrfs subvolume show "/mnt/$subvolume" &>/dev/null || missing+=("$subvolume")
     done < <(printf '@\n'; layout_subvolumes keep ask)
     if (( ${#missing[@]} > 0 )); then
-        die "Missing subvolumes: ${missing[*]}. This is not a system created by this installer; reinstall supports only installer-created layouts."
+        die "Missing or invalid Btrfs subvolumes: ${missing[*]}. Reinstall requires an installer-created layout."
     fi
 
-    if [[ ! -d /mnt/@sbctl/keys ]] || [[ -z "$(ls -A /mnt/@sbctl/keys 2>/dev/null)" ]]; then
-        die '@sbctl contains no Secure Boot key material; new UKIs could not be signed. Reinstall requires the preserved sbctl keys.'
-    fi
+    for file in db.key db.pem; do
+        if [[ ! -f "/mnt/@sbctl/keys/db/$file" || ! -s "/mnt/@sbctl/keys/db/$file" ]]; then
+            die "Missing or empty Secure Boot signing file: @sbctl/keys/db/$file"
+        fi
+    done
 }
 
 preflight_verify_esp() {
@@ -422,26 +423,22 @@ reinstall_preserving_state() {
         "Partition table, ESP, LUKS container, and Secure Boot keys are kept."
     confirm 'Retire the current root and reinstall?' || die 'Reinstall cancelled; nothing was changed.'
 
-    show_section "Retiring Current Root"
+    show_section "Recreating Subvolumes"
     local timestamp old_root
     timestamp=$(date +%Y%m%d-%H%M%S)
     old_root="@old-reinstall-$timestamp"
     [[ ! -e "/mnt/$old_root" ]] || die "Subvolume $old_root already exists."
 
-    show_info "Renaming @ to $old_root"
-    mv -T -- /mnt/@ "/mnt/$old_root"
-    retired_root=$old_root
-
+    # Recreate @ first so a long snapshot cleanup doesn't leave it missing.
     for subvolume in "${effective_recreate[@]}"; do
-        [[ "$subvolume" != @ ]] || continue
-        if [[ -d "/mnt/$subvolume" ]]; then
+        if [[ "$subvolume" == @ ]]; then
+            show_info "Renaming @ to $old_root"
+            mv -T -- /mnt/@ "/mnt/$old_root"
+            retired_root=$old_root
+        elif [[ -d "/mnt/$subvolume" ]]; then
             show_info "Deleting $subvolume"
             delete_subvolume_tree "$subvolume"
         fi
-    done
-
-    show_section "Recreating Subvolumes"
-    for subvolume in "${effective_recreate[@]}"; do
         btrfs subvolume create "/mnt/$subvolume"
     done
 
@@ -453,8 +450,8 @@ reinstall_preserving_state() {
     top_mounted=no
 
     show_section "Mounting Target Layout"
-    mount_target_layout
     mounted=yes
+    mount_target_layout
 
     install_target_system
     verify_home_ownership
