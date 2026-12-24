@@ -138,15 +138,22 @@ target_chroot() {
     arch-chroot /mnt "$@"
 }
 
-# Each settings/<subsystem>/ directory is a partial root filesystem. Files are
-# installed 0644, or 0755 when executable, whatever the checkout's umask was.
+# Each settings/<subsystem>/ directory is a partial root filesystem. Files
+# under /usr/local/{bin,sbin} are commands even if Archiso stripped the
+# executable bit. Elsewhere, preserve the source's executable status.
 install_settings_tree() {
-    local tree=$1 source mode
+    local tree=$1 source destination mode
 
     while IFS= read -r -d '' source; do
-        mode=0644
-        [[ -x "$source" ]] && mode=0755
-        install -D -m "$mode" "$source" "/mnt${source#"$tree"}"
+        destination=${source#"$tree"}
+        case "$destination" in
+            /usr/local/bin/* | /usr/local/sbin/*) mode=0755 ;;
+            *)
+                mode=0644
+                [[ -x "$source" ]] && mode=0755
+                ;;
+        esac
+        install -D -m "$mode" "$source" "/mnt$destination"
     done < <(find "$tree" -type f -print0)
 }
 
@@ -229,8 +236,8 @@ setup_snapper() {
     sed -i 's/^SNAPPER_CONFIGS=.*/SNAPPER_CONFIGS="root"/' /mnt/etc/conf.d/snapper
     chmod 0750 /mnt/.snapshots
 
-    # Install snap-pac only after Snapper's root config is in place, so
-    # installer pacman work is not captured.
+    # Defer snap-pac until the root config exists. Its own post-install hook
+    # may create a snapshot, but the target is not yet fully configured.
     target_chroot pacman -S --needed --noconfirm snap-pac
 }
 
@@ -296,7 +303,7 @@ configure_target_system() {
         apparmor.service auditd.service tailscaled.service pcscd.service \
         fstrim.timer systemd-boot-update.service
 
-    sed -Ei 's/^#(Color)$/\1\nILoveCandy/;s/^#(ParallelDownloads).*/\1 = 10/' /mnt/etc/pacman.conf
+    sed -Ei 's/^#(Color)$/\1\nILoveCandy/;s/^#?(ParallelDownloads).*/\1 = 10/' /mnt/etc/pacman.conf
 
     case "$unlock_method" in
         fido2) crypt_options="fido2-device=auto,x-systemd.device-timeout=30" ;;
@@ -365,6 +372,20 @@ finalize_target_dns() {
     # live environment provides by bind-mounting its resolv.conf over a
     # regular file. Only now hand resolution over to systemd-resolved.
     ln -sf /run/systemd/resolve/stub-resolv.conf /mnt/etc/resolv.conf
+}
+
+# Snapshot the mounted target directly, without the live system's snapperd
+# or another chroot bind mount over the finalized /etc/resolv.conf.
+create_install_snapshot() {
+    local description=$1 number
+
+    show_info "Creating root snapshot: $description"
+    if ! number=$(snapper --no-dbus --root /mnt --config root create \
+        --type single --read-only --description "$description" --print-number); then
+        show_error "Failed to create the installation baseline snapshot."
+        return 1
+    fi
+    show_success "Created root snapshot #$number: $description"
 }
 
 delete_boot_entries_by_label() {

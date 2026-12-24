@@ -354,6 +354,7 @@ enroll_unlock_and_secure_boot
 unset userpass userpass2
 
 show_section "Finalizing Installation"
+create_install_snapshot "Arch Linux - Initial installation"
 if ! umount -R /mnt; then
     show_error "Failed to unmount /mnt cleanly. Close open files on it, then run: umount -R /mnt"
 fi
