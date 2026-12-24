@@ -322,11 +322,7 @@ configure_target_system() {
 
     target_chroot mkinitcpio -P
 
-    if ! target_chroot id -u "$username" &>/dev/null; then
-        target_chroot useradd -m -G users,wheel -s /bin/bash "$username"
-    else
-        target_chroot usermod -aG users,wheel "$username"
-    fi
+    target_chroot useradd -m -G users,wheel -s /bin/bash "$username"
 
     install_user_settings
 
