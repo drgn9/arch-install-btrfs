@@ -418,6 +418,7 @@ reinstall_preserving_state() {
     show_danger "Confirm reinstall" \
         "Preserved:  ${effective_preserve[*]}" \
         "Recreated:  ${effective_recreate[*]}" \
+        "All root and home snapshots will be deleted, even if @home is kept." \
         "Boot unlock: $unlock_method (from the LUKS header)" \
         "The current root is retained as @old-reinstall-<timestamp>." \
         "Partition table, ESP, LUKS container, and Secure Boot keys are kept."

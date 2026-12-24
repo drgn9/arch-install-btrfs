@@ -14,9 +14,12 @@ UEFI → Linux Boot Manager (systemd-boot)
 | --- | --- |
 | [Build installation media](#build) | Arch Linux host: `sudo ./iso/build.sh` |
 | [Erase a disk and install](#installation) | Custom ISO: `install-arch` |
+| [Verify the installation](#post-installation-verification) | Installed desktop: first boot |
+| [Manage Btrfs and snapshots](#day-to-day-btrfs) | Running desktop: Btrfs Assistant or `snapper` |
+| [Save or recover personal files](#manual-home-snapshots) | Running desktop: `snapper -c home` |
 | [Undo a package transaction](#undo-a-package-transaction) | Running desktop: `snapper` |
 | [Repair, restore or reinstall](#recovery) | Arch Rescue or custom ISO: `rescue-root` |
-| [Refresh the installed rescue image](#maintenance) | Running desktop: `sudo ./rescue-uki/build.sh` |
+| [Refresh the installed rescue image](#refresh-the-installed-rescue-image) | Running desktop: build, sign, install and boot-test |
 
 ## Build
 
@@ -91,6 +94,43 @@ keys stay on encrypted `@sbctl`. Before enrollment the installer rechecks
 Setup Mode, temporarily clears immutable flags on `KEK` and `db` if necessary,
 and attempts to restore those flags even if enrollment fails.
 
+## Post-installation verification
+
+Run these checks from the installed desktop after the first boot, not from the ISO.
+
+```bash
+# Boot and security
+sudo sbctl status
+sudo sbctl verify
+sudo bootctl --no-pager list
+cat /sys/kernel/security/lockdown
+sudo auditctl -s
+
+# Storage and snapshots
+lsblk -f
+sudo cryptsetup status cryptroot
+findmnt -t btrfs -o TARGET,FSROOT,OPTIONS
+sudo btrfs device stats /
+sudo snapper list-configs
+sudo snapper -c root list
+sudo snapper -c home list
+sudo snapper -c home get-config
+
+# Maintenance, firewall and services
+systemctl list-timers --all btrfs-scrub@-.timer fstrim.timer
+sudo nft list table inet workstation
+systemctl --failed
+systemctl --user --failed
+```
+
+- [ ] Secure Boot enabled, Setup Mode disabled, all expected EFI files signed. **Arch Linux** is the default and **Arch Rescue** is listed.
+- [ ] Lockdown shows `[integrity]`. Audit reports `enabled 2`, `backlog_limit 8192` and `lost 0`.
+- [ ] `cryptroot` is active on LUKS2. All 20 [Btrfs mounts](#btrfs-subvolumes) match the table and all device error counters are zero.
+- [ ] Snapper lists `root` and `home`. The correct [installation baseline](#installation-baseline) exists under `root`. Home has `TIMELINE_CREATE=no`; only `0` (current) is expected before the first manual snapshot.
+- [ ] Scrub and TRIM have upcoming runs. The `inet workstation` chain policies are `drop` for input and forwarding, `accept` for output. Both failed-unit lists are empty.
+
+Finally, [boot Arch Rescue](#recovery) once and choose **Repair installed system** to test unlock and mounting. Follow the printed cleanup steps; no restore or reinstall is needed.
+
 ## System configuration
 
 ### Disk layout
@@ -106,8 +146,8 @@ use `noatime,compress=zstd:3`. The default Btrfs subvolume is the top level
 
 ### Btrfs subvolumes
 
-Only `@` is rolled back by Snapper. It includes `/var/lib/pacman` and
-`/etc/shadow`. The last column applies to **rescue reinstall**, not snapshot
+Snapper manages `@` and `@home` independently. **Restore root from snapshot**
+replaces only `@`. The last column applies to **rescue reinstall**, not snapshot
 restoration. **Recreate** deletes the previous contents, including child subvolumes.
 
 | Subvolume | Mount | Extra mount options | Reinstall |
@@ -115,6 +155,7 @@ restoration. **Recreate** deletes the previous contents, including child subvolu
 | `@` | `/` | — | Retire and recreate |
 | `@snapshots` | `/.snapshots` | `nodev,nosuid,noexec` | Recreate |
 | `@home` | `/home` | `nodev,nosuid` | Prompt |
+| `@home_snapshots` | `/home/.snapshots` | `nodev,nosuid,noexec` | Recreate |
 | `@root` | `/root` | `nodev,nosuid` | Recreate |
 | `@var_log` | `/var/log` | `nodev,nosuid,noexec` | Recreate |
 | `@var_cache` | `/var/cache` | `nodev,nosuid,noexec` | Recreate |
@@ -239,7 +280,72 @@ sudo systemd-cryptenroll "$luks_device"
 
 LUKS header changes survive rollback and do not require a UKI rebuild.
 
-## Snapshots and rollback
+## Day-to-day Btrfs
+
+Use `sudo pacman -Syu` as usual. Check the installed configurations with
+`sudo snapper list-configs`. Each has its own snapshot numbers and retention policy.
+
+| Config | Captures | Default triggers | Snapshot storage |
+| --- | --- | --- | --- |
+| `root` | `@` including `/etc`, `/usr`, login password hashes and the pacman database | Installation baseline, `snap-pac` pre/post pairs, manual | `/.snapshots` |
+| `home` | `@home` including user settings, caches, downloads, videos and datasets | **Manual only** | `/home/.snapshots` |
+
+Snapshots do not include other mounts or [sibling subvolumes](#btrfs-subvolumes).
+**Keep daily backups on another device.** Exclude `/home/.snapshots` if backing up
+all of `/home`; it is already outside `/home/USERNAME`. A disk failure can destroy
+both the live files and their snapshots.
+
+### Btrfs Assistant
+
+| Tab | What to use it for |
+| --- | --- |
+| Overview | Check **Free (Estimated)**, refresh usage and start or monitor a scrub. |
+| Subvolumes | Inspect the layout. Do not delete installer subvolumes or manage individual Snapper snapshots here. |
+| Snapper | Select `root` for OS snapshots or `home` for personal files. Create, browse and delete snapshots here. |
+| Snapper Settings | Timeline creation and cleanup are off by default for both configurations. |
+| Btrfs maintenance | Leave scheduled balance off. Do not enable a second scrub schedule here. |
+
+For a **whole-root restore**, use [Arch Rescue](#restore-root-from-snapshot),
+not the GUI restore button or `snapper rollback`. This system boots `subvol=@`
+explicitly. Rescue replaces that named subvolume and rebuilds and signs the
+matching UKI on the ESP.
+
+### Check space and health
+
+```bash
+findmnt -t btrfs -o TARGET,FSROOT
+sudo btrfs filesystem usage /
+sudo btrfs device stats /
+```
+
+All subvolumes share one pool of space. **Allocated** is space Btrfs has set
+aside for data, metadata and system blocks. The percentage bars show how full
+those allocations are, not how full the disk is. Btrfs allocates more as needed.
+Use **Free (Estimated)** or `df -h /` for everyday capacity checks.
+**Free (Minimum)** is a conservative estimate, not space already consumed.
+
+### Monthly scrub
+
+The installer enables `btrfs-scrub@-.timer` alongside `fstrim.timer`. One scrub
+of `/` checks the shared Btrfs filesystem, including home and both snapshot stores.
+The timer runs monthly with a randomized delay of up to a week. Check the next
+run and the current or last result:
+
+```bash
+systemctl list-timers --all btrfs-scrub@-.timer
+sudo btrfs scrub status /
+```
+
+**You can reboot normally during a scrub.** Systemd interrupts the scan with
+`SIGINT`. If status shows an interrupted or canceled scan, use `sudo btrfs scrub resume /`
+to continue from saved progress. The timer starts a new scan next month, not an
+immediate retry. For an extra check when none is running, use **Scrub → Start**
+in Btrfs Assistant or `sudo btrfs scrub start /`.
+
+Scrub can repair corruption only when a good replica exists. On this single-drive
+layout, metadata is duplicated but ordinary file data is not. If scrub reports
+uncorrectable errors or device error counters increase, verify your backups and
+investigate the drive. Routine balance, defragmentation and quotas are unnecessary.
 
 ### Installation baseline
 
@@ -252,31 +358,132 @@ Select it by description, not number: `snap-pac` may have created an earlier sna
 This is a pre-boot baseline, not an external backup. Restoring it reverts packages
 and login password hashes, not LUKS credentials. Update an old baseline after restoring it.
 
-### Manage snapshots
+### Manage root snapshots
 
-`snap-pac` creates pre/post pairs for package transactions. Timeline snapshots
-and scheduled cleanup are disabled. Snapshots remain until manually deleted
-or until reinstall recreates `@snapshots`.
+List all root snapshots or just package transaction pairs:
 
 ```bash
 sudo snapper -c root list
 sudo snapper -c root list --type pre-post
 ```
 
-To delete a single snapshot or a pair, substitute numbers from the list:
+Use **Snapper numbers**, not Btrfs subvolume IDs. `0` is the current system.
+A `single` snapshot stands alone. A `post` row's **Pre #** points to the state
+before that transaction. For example, if snapshot 9 lists **Pre # 8**, the
+pair is `8..9` and snapshot 8 is the one to restore to undo that transaction.
+
+Before editing `/etc/pacman.conf`, for example, make a named checkpoint:
 
 ```bash
-sudo snapper -c root delete NUMBER
-sudo snapper -c root delete PRE POST
+sudo snapper -c root create --read-only --print-number --description "Before editing pacman.conf"
 ```
+
+After editing, substitute the printed number for `NUMBER`. These checks show
+the changed paths and the contents of the change without reverting anything.
+
+```bash
+sudo snapper -c root status NUMBER..0
+sudo snapper -c root diff NUMBER..0 /etc/pacman.conf
+```
+
+To revert **only that file** after reviewing the diff, run
+`sudo snapper -c root undochange NUMBER..0 /etc/pacman.conf`. This discards all
+later edits to that file. For boot configuration changes, also rebuild and verify
+the UKI as shown below.
+
+**Review snapshots periodically**, particularly after large upgrades. Keep the
+installation baseline if present, and recent known-good checkpoints. There is no scheduled
+cleanup. A `number` label in the Cleanup column does not enable it. A rescue
+reinstall erases the entire snapshot history.
+
+Snapshots share unchanged blocks. Older snapshots keep replaced or deleted data
+alive, so adding up their apparent sizes is misleading. Delete unneeded snapshots
+through Snapper, not `rm`. Choose one command below for a single snapshot or a
+matched pair. `--sync` waits for Btrfs to reclaim blocks no longer referenced.
+
+```bash
+sudo snapper -c root delete --sync NUMBER
+sudo snapper -c root delete --sync PRE POST
+```
+
+Roots retained by rescue are separate from Snapper. See [Remove retained roots](#remove-retained-roots).
+
+### Manual home snapshots
+
+Before a large edit or dataset rebuild, save your work and close applications
+writing to the files. For DuckDB, finish transactions and close the database
+cleanly. Snapshots capture filesystem state, not unsaved application data.
+
+```bash
+sudo snapper -c home create --read-only --print-number --description "Before dataset rebuild"
+sudo snapper -c home list
+```
+
+To recover a file, browse `home` in Btrfs Assistant or copy it under a new name.
+Substitute a **home** snapshot number and your actual paths. Compare the recovered
+copy before replacing the live file.
+
+```bash
+sudo cp -a --no-clobber "/home/.snapshots/NUMBER/snapshot/$USER/Documents/model.xlsx" \
+    "$HOME/Documents/model-recovered.xlsx"
+```
+
+**Measure space before enabling a schedule.** Check `sudo btrfs filesystem usage /`
+before the snapshot and after a representative workload. Rewriting a large DuckDB
+file or deleting a movie can leave old blocks pinned until the last referencing
+snapshot is gone. To estimate sharing for one snapshot:
+
+```bash
+sudo btrfs filesystem du -s /home/.snapshots/NUMBER/snapshot
+```
+
+`Total` includes shared data. `Exclusive` estimates unshared extents, not exact
+physical bytes recoverable after compression and metadata. Do not sum snapshot
+sizes. When you no longer need a checkpoint, delete it and compare free space again:
+
+```bash
+sudo snapper -c home delete --sync NUMBER
+sudo btrfs filesystem usage /
+```
+
+### Optional automatic home snapshots
+
+Only after `sudo snapper list-configs` shows `home` on `/home` and `findmnt -M /home/.snapshots`
+shows `@home_snapshots`, run the following **on the installed desktop**. Do not run
+`snapper create-config` over the existing mount. This example retains 24 hourly
+and two daily points. These are counts, not disk-space limits or guaranteed ages.
+
+```bash
+sudo snapper -c home set-config TIMELINE_CREATE=yes TIMELINE_CLEANUP=yes \
+    TIMELINE_MIN_AGE=3600 TIMELINE_LIMIT_HOURLY=24 TIMELINE_LIMIT_DAILY=2 \
+    TIMELINE_LIMIT_WEEKLY=0 TIMELINE_LIMIT_MONTHLY=0 \
+    TIMELINE_LIMIT_QUARTERLY=0 TIMELINE_LIMIT_YEARLY=0
+sudo systemctl enable --now snapper-timeline.timer snapper-cleanup.timer
+sudo snapper -c home get-config
+systemctl list-timers --all snapper-timeline.timer snapper-cleanup.timer
+```
+
+The timers are shared. `root` still has timeline and cleanup disabled. Only home
+snapshots tagged `timeline` are pruned; the manual checkpoints above are not.
+Check `sudo snapper -c home list` after the next hourly run.
+
+To return to manual-only operation without deleting existing snapshots:
+
+```bash
+sudo snapper -c home set-config TIMELINE_CREATE=no TIMELINE_CLEANUP=no
+```
+
+If no other configuration needs the timers, also run
+`sudo systemctl disable --now snapper-timeline.timer snapper-cleanup.timer`.
 
 ### Undo a package transaction
 
-For a recent transaction on a bootable system, review the changes first.
-Replace `PRE` and `POST` with the matching snapshot numbers.
+For a recent transaction on a bootable system, substitute the matching `PRE` and
+`POST` numbers. Review `sudo snapper -c root status PRE..POST` first. Undoing
+that pair can overwrite later changes to the same files. If the system won't boot,
+[restore the pre snapshot from rescue](#restore-root-from-snapshot) instead.
 
 ```bash
-sudo snapper -c root status PRE..POST
 sudo snapper -c root undochange PRE..POST
 sudo mkinitcpio -P
 sudo sbctl verify
@@ -346,10 +553,11 @@ If the final rename fails and `@` is missing, restore the retained root before r
 
 ### Reinstall OS preserving selected state
 
-**Reinstallation deletes all existing Snapper snapshots and every storage area
-marked Recreate in the [subvolume table](#btrfs-subvolumes).** `@home` is
-preserved by default; erasing it requires typing `ERASE` and leaves no copy.
-The retained root cannot recover deleted sibling subvolumes.
+**Reinstallation deletes both root and home snapshots, even when preserving
+`@home`.** It recreates all storage marked Recreate in the [subvolume table](#btrfs-subvolumes)
+and resets home snapshots to manual only. `@home` is preserved by default;
+erasing it requires typing `ERASE` and leaves no copy. The retained root cannot
+recover deleted sibling subvolumes.
 
 - Preflight requires `@`, `@home` and the four preserved Btrfs subvolumes, nonempty regular files `@sbctl/keys/db/db.key` and `@sbctl/keys/db/db.pem`, a mountable ESP and at least 16 GiB free on Btrfs.
 - The image supplies the package **list** and settings from build time. `pacstrap` downloads packages from the repositories. Check the displayed payload revision before confirming.
@@ -406,23 +614,57 @@ sudo umount /mnt
 
 ## Maintenance
 
-Update the desktop with `sudo pacman -Syu`. [Rebuild the ISO](#build) after
-installer changes or before a new install. Neither replaces the rescue UKI on the ESP.
+Desktop updates and [ISO builds](#build) do not refresh the installed rescue UKI.
+Rebuild the ISO after installer changes or before a fresh install. Boot-test
+replacement USBs before relying on them.
 
-To refresh **only the installed rescue UKI**, run from the desired checkout
-on the installed desktop with `/efi` and `/var/lib/sbctl` mounted:
+### Refresh the installed rescue image
 
-```bash
-sudo ./rescue-uki/build.sh
-sudo sbctl sign -o /efi/EFI/Linux/arch-rescue.efi artifacts/arch-rescue.efi
-sudo sbctl verify
-sudo bootctl list
-```
+Use this after rescue fixes, relevant kernel or firmware updates, or changes to
+the embedded reinstall package lists and settings. Work from the repository root
+on the installed desktop. Keep a tested recovery USB: **Snapper cannot restore the ESP.**
 
-Keep a tested recovery USB. Boot [Arch Rescue](#recovery) with the new password,
-check `uname -r`, `/usr/lib/os-release` and networking, then use **Repair installed system**
-to test unlocking and mounting. Follow the printed cleanup instructions. Boot-test
-replacement USBs the same way; no restore or reinstall is needed.
+1. Check the mounts and free space. `/efi` must be the ESP and `/var/lib/sbctl`
+   must be `@sbctl`. Leave room on the ESP for a second rescue image while staging.
+
+   ```bash
+   findmnt -M /efi
+   findmnt -M /var/lib/sbctl
+   df -h /efi
+   ```
+
+2. Build from the desired checkout with internet access. The builder installs
+   dependencies, asks for the rescue root password and uses mkosi to package
+   `linux-lts`, rescue tools and the current reinstall payload. Reuse the old
+   password or choose a new one; desktop and LUKS credentials are unaffected.
+   This step writes `artifacts/arch-rescue.efi`, not the installed image.
+
+   ```bash
+   sudo ./rescue-uki/build.sh
+   ```
+
+3. Sign the unsigned artifact with this machine's existing keys. Stage it outside
+   the boot menu directory so the current rescue image remains available.
+
+   ```bash
+   sudo sbctl sign -o /efi/arch-rescue-next.efi artifacts/arch-rescue.efi
+   sudo sbctl verify /efi/arch-rescue-next.efi
+   ```
+
+4. **Only after verification reports the staged image is signed**, replace the
+   installed rescue UKI. Confirm both UKIs are signed and `Arch Rescue` is listed.
+
+   ```bash
+   sudo mv -fT /efi/arch-rescue-next.efi /efi/EFI/Linux/arch-rescue.efi
+   sudo sbctl verify
+   sudo bootctl --no-pager list
+   ```
+
+The filename stays the same. No new firmware entry, key enrollment or desktop
+UKI rebuild is needed. [Boot Arch Rescue once](#recovery), log in with the
+build password, check `uname -r`, `/usr/lib/os-release` and networking, then use
+**Repair installed system** to test unlocking and mounting. Follow the printed
+cleanup instructions. No restore or reinstall is needed.
 
 ## Repository layout
 

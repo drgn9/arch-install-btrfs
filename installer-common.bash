@@ -23,6 +23,7 @@ BTRFS_LAYOUT=(
     "@            /                    -                    recreate"
     "@snapshots   /.snapshots          nodev,nosuid,noexec  recreate"
     "@home        /home                nodev,nosuid         ask"
+    "@home_snapshots /home/.snapshots  nodev,nosuid,noexec  recreate"
     "@root        /root                nodev,nosuid         recreate"
     "@var_log     /var/log             nodev,nosuid,noexec  recreate"
     "@var_cache   /var/cache           nodev,nosuid,noexec  recreate"
@@ -228,13 +229,17 @@ mount_target_layout() {
 setup_snapper() {
     show_info "Configuring Snapper"
 
-    # The same result as `snapper create-config /`, without the nested
-    # .snapshots subvolume it would create: @snapshots is already mounted there.
-    install -m 0640 /mnt/usr/share/snapper/config-templates/default /mnt/etc/snapper/configs/root
+    # Both .snapshots paths already mount sibling subvolumes. Do not let
+    # snapper create-config create nested ones. snap-pac defaults to root only.
+    local configs=/mnt/etc/snapper/configs
+    install -m 0640 /mnt/usr/share/snapper/config-templates/default "$configs/root"
     sed -Ei 's/^(TIMELINE_CREATE|TIMELINE_CLEANUP|NUMBER_CLEANUP|EMPTY_PRE_POST_CLEANUP)=.*/\1="no"/' \
-        /mnt/etc/snapper/configs/root
-    sed -i 's/^SNAPPER_CONFIGS=.*/SNAPPER_CONFIGS="root"/' /mnt/etc/conf.d/snapper
+        "$configs/root"
+    install -m 0640 "$configs/root" "$configs/home"
+    sed -i 's|^SUBVOLUME=.*|SUBVOLUME="/home"|' "$configs/home"
+    sed -i 's/^SNAPPER_CONFIGS=.*/SNAPPER_CONFIGS="root home"/' /mnt/etc/conf.d/snapper
     chmod 0750 /mnt/.snapshots
+    chmod 0700 /mnt/home/.snapshots
 
     # Defer snap-pac until the root config exists. Its own post-install hook
     # may create a snapshot, but the target is not yet fully configured.
@@ -301,7 +306,7 @@ configure_target_system() {
         iwd.service systemd-networkd.service systemd-networkd-wait-online.service \
         systemd-resolved.service systemd-timesyncd.service nftables.service \
         apparmor.service auditd.service tailscaled.service pcscd.service \
-        fstrim.timer systemd-boot-update.service
+        fstrim.timer btrfs-scrub@-.timer systemd-boot-update.service
 
     sed -Ei 's/^#(Color)$/\1\nILoveCandy/;s/^#?(ParallelDownloads).*/\1 = 10/' /mnt/etc/pacman.conf
 
