@@ -52,7 +52,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 PROFILE_DIR="$WORK_DIR/profile"
-cp -r "$RELENG_DIR" "$PROFILE_DIR"
+cp -R "$RELENG_DIR" "$PROFILE_DIR"
 
 # Extra live-environment packages on top of the stock releng list
 cat "$SCRIPT_DIR/packages.x86_64" >>"$PROFILE_DIR/packages.x86_64"
