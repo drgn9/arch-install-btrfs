@@ -1,744 +1,440 @@
-# Arch New Installer
+# Arch Linux Btrfs Installer
 
-Personal Arch Linux installer for a UEFI laptop/desktop setup built around Btrfs, systemd-boot with signed UKIs, Snapper rollback, and an on-disk rescue UKI.
-
-The supported install path is the custom ISO built by this repository. Do not use a stock Arch ISO clone-and-run workflow for normal installs; the installer expects the generated rescue UKI artifact to be present inside the custom ISO.
-
-## 0. Design Overview
-
-This installer creates one Arch Linux system with:
-
-- UEFI boot only.
-- Btrfs root filesystem with sibling subvolumes.
-- One installed kernel: `linux`.
-- Unified Kernel Images (Type #2) booted through a signed `systemd-boot` boot menu.
-- No GRUB, shim, or Type #1 loader entries.
-- Mandatory LUKS root encryption with selectable FIDO2 + PIN or passphrase-only unlock.
-- Mandatory Secure Boot setup with `sbctl`.
-- Mandatory kernel lockdown in integrity mode.
-- Default-deny nftables host firewall with selectable persistent profiles.
-- Snapper root snapshots with `snap-pac` pre/post pacman snapshots.
-- No scheduled Snapper cleanup. Snapshots stay until you delete them.
-- A rescue UKI installed on the target ESP for rollback/repair without USB media.
-
-The boot chain is:
+Personal Arch Linux installation and recovery framework for x86-64 UEFI systems.
+The custom ISO installs one encrypted Btrfs system with Snapper and two signed
+Unified Kernel Images (UKIs): the desktop and an independent rescue environment.
 
 ```text
-firmware -> signed systemd-boot -> signed arch-linux.efi (default)
-                                -> signed arch-rescue.efi (menu entry)
+UEFI → Linux Boot Manager (systemd-boot)
+       ├── arch-linux.efi    Arch Linux   (linux, default)
+       └── arch-rescue.efi   Arch Rescue  (linux-lts)
 ```
 
-`systemd-boot` auto-discovers the UKIs in `/efi/EFI/Linux/`; there are no loader entry files. The rescue UKI is displayed as `Arch Rescue`. The firmware gets a single boot entry named `Linux Boot Manager`.
+| Task | Where to start |
+| --- | --- |
+| [Build installation media](#build) | Arch Linux host: `sudo ./iso/build.sh` |
+| [Erase a disk and install](#installation) | Custom ISO: `install-arch` |
+| [Undo a package transaction](#undo-a-package-transaction) | Running desktop: `snapper` |
+| [Repair, restore or reinstall](#recovery) | Arch Rescue or custom ISO: `rescue-root` |
+| [Refresh the installed rescue image](#maintenance) | Running desktop: `sudo ./rescue-uki/build.sh` |
 
-User-facing commands:
+## Build
 
-```text
-install-arch      run the installer from the custom ISO
-firewall-profile  select the persistent nftables firewall profile
-rescue-root       repair, restore, or reinstall the OS from rescue media
-```
-
-Build/install flow:
-
-```text
-sudo ./iso/build.sh
-    -> builds artifacts/arch-rescue.efi
-    -> embeds this repo and the rescue UKI into a custom ISO
-
-boot custom ISO
-    -> run install-arch
-    -> installer copies arch-rescue.efi to the target ESP
-    -> installer installs signed systemd-boot and creates the Linux Boot Manager firmware entry
-```
-
-Secure Boot model:
-
-- Firmware must already be in Secure Boot Setup Mode before the installer runs.
-- The installer reads the firmware's TPM event log before any disk work. If every pre-boot driver in it came from the firmware itself (no device option ROMs), it asks whether to enroll only your private keys or your private keys plus Microsoft's. If the log is unavailable, cannot be decoded, or shows a driver from a device, it tells you that Microsoft's keys are required and why, and enrolls them alongside yours without asking. The Installation Summary shows the result. The log only covers hardware attached while the installer was booted.
-- With only your private keys enrolled, nothing signed by Microsoft boots while Secure Boot is on: no Windows, no shim-based distribution, no Microsoft-signed USB media.
-- The installer creates `sbctl` keys, enrolls them, and signs the `systemd-bootx64.efi` source (which `bootctl` copies to the ESP), `arch-linux.efi`, and `arch-rescue.efi`. A failed signature stops the install.
-- `fwupd` is configured for custom Secure Boot keys with `/usr/lib/fwupd/efi/fwupdx64.efi.signed` and `DisableShimForSecureBoot=true`.
-- Secure Boot private keys remain on the installed system under `/var/lib/sbctl`, which is mounted from the `@sbctl` Btrfs subvolume.
-- The rescue UKI is not signed at ISO build time. It is signed during installation with the target system's keys.
-
-## 1. Build
-
-Build on an Arch Linux machine from the repository root:
-
-```bash
-sudo ./iso/build.sh
-```
-
-Package caches:
-
-- The ISO build downloads into the build machine's normal pacman cache, `/var/cache/pacman/pkg/`, and reuses what is already there.
-- The rescue UKI build uses mkosi's own package cache, `/var/cache/mkosi/` when run with `sudo`. It is separate from the host's pacman cache and databases, and it is kept between builds.
-- Update the build machine before building for fresher package databases and fewer mirror/version mismatches:
+Run from the repository root on an Arch Linux host. **Save previous builds elsewhere:**
+the builder clears `iso/out/` before creating the ISO and removes `artifacts/` on success.
 
 ```bash
 sudo pacman -Syu
 sudo ./iso/build.sh
 ```
 
-- Each build starts with fresh image roots. Temporary rescue output and workspaces are kept under `/var/tmp/` and removed on exit. Unpacked image roots and the final ISO still need additional disk space while building.
+The builder installs dependencies, prompts for a rescue root password and embeds
+the unsigned mkosi rescue UKI and current working tree in an Archiso `releng` image.
+The installer signs the rescue UKI with the target machine's keys.
+Commit first so the recorded Git revision matches the source.
 
-The build script does all required build work. There is no separate required rescue UKI build command.
+Write `iso/out/arch-btrfs-*.iso` to USB. A stock Arch ISO lacks the required rescue UKI.
 
-What the build does:
+## Installation
 
-1. Installs its build dependencies with `pacman -S --needed --noconfirm`: `archiso`, `rsync`, and `git` for the ISO, and `mkosi`, `python-pefile`, `openssl`, `systemd-ukify`, `kmod`, `libarchive`, `cpio`, and `zstd` for the rescue UKI. pacman skips packages already installed and current.
-2. Prompts for a rescue root password.
-3. Hashes that password into a temporary `rescue-uki/mkosi.rootpw` file.
-4. Builds the rescue UKI with the `mkosi` package from the Arch repositories. `rescue-uki/mkosi.conf` copies `rescue-root` and the reinstall payload (package lists, settings, `installer-common.bash`) into the image straight from the repository. Build history and incremental image caching are disabled for a fresh image root each time.
-5. Writes the rescue UKI artifact to `artifacts/arch-rescue.efi`.
-6. Deletes the temporary password file on exit.
-7. Builds the custom ISO from the Arch `releng` archiso profile.
-8. Copies the current repository into the ISO at `/root/arch-new-install`.
-9. Explicitly embeds `artifacts/arch-rescue.efi` into the ISO.
-10. Removes the intermediate `artifacts/` directory after the ISO is built.
+**A fresh install erases the entire selected disk, including its ESP and all
+snapshots. Back up anything you need to another device.** To keep the existing
+LUKS container and selected data, use [rescue reinstall](#reinstall-os-preserving-selected-state).
 
-Build outputs:
+1. Put the firmware in Secure Boot **Setup Mode**. Disabling Secure Boot alone is not sufficient.
+2. Boot the custom ISO in UEFI mode and [connect to the internet](#live-networking).
+3. Run `install-arch`. Leave `/mnt` unmounted and `/dev/mapper/cryptroot` unused.
+4. Choose passphrase-only or FIDO2 + PIN, the Secure Boot policy when offered, and whether to block Bluetooth and Thunderbolt. Set the hostname, timezone, username and password.
+5. Select the disk and review the summary. Optional whole-device `blkdiscard` is **not** guaranteed secure erasure. After confirming the install, you can review and delete stale firmware boot entries.
+6. For FIDO2, insert your key when prompted. Enter the installation user's password as the existing LUKS passphrase, then follow the PIN and touch prompts.
+7. On completion, run `systemctl reboot --firmware-setup`, enable Secure Boot and boot **Linux Boot Manager**.
+
+### Live networking
+
+Use Ethernet or run `iwctl` on the ISO or in Arch Rescue. At the `iwctl`
+prompt, substitute your interface and network name:
 
 ```text
-artifacts/arch-rescue.efi         generated rescue UKI intermediate, removed after successful ISO build
-iso/out/arch-btrfs-*.iso          final generated installer ISO, gitignored
+device list
+station wlan0 scan
+station wlan0 get-networks
+station wlan0 connect "SSID"
+exit
 ```
 
-The ISO contains these launcher commands:
+Retry the action after connecting. A fresh installation does not inherit live Wi-Fi credentials.
 
-```text
-install-arch
-rescue-root
-```
+### Credentials
 
-Rebuild the ISO when:
+| Credential | Purpose |
+| --- | --- |
+| Rescue root password | Set when building the rescue UKI. Used only to log in to Arch Rescue. |
+| User password | Desktop login and `sudo`. Set on install or reinstall. |
+| LUKS passphrase | Initially the fresh install's user password. Remains available with FIDO2 unless removed. |
+| FIDO2 PIN | Configured on the token. Used with the enrolled key to unlock LUKS. |
 
-- Installer code changes.
-- Rescue behavior changes.
-- You want a newer rescue UKI kernel/package set.
-- The live ISO pacman keyring is old.
+Changing the login password or using rescue reinstall does **not** change the LUKS passphrase.
 
-## 2. Install
+### Secure Boot
 
-Boot the generated custom ISO, then run:
+The installer checks the TPM event log for pre-boot drivers. If it can trace
+all recorded drivers to firmware, it offers owner keys alone or owner keys
+plus Microsoft's. Otherwise it includes Microsoft's keys to reduce the risk
+of blocking device option ROMs. The log covers only hardware present at boot.
+
+With owner keys alone, a Microsoft signature by itself does not authorize
+Windows, shim or USB boot media. You may need to disable Secure Boot to boot
+the recovery USB.
+
+`sbctl` creates the owner keys and enrolls the public certificates. Private
+keys stay on encrypted `@sbctl`. Before enrollment the installer rechecks
+Setup Mode, temporarily clears immutable flags on `KEK` and `db` if necessary,
+and attempts to restore those flags even if enrollment fails.
+
+## System configuration
+
+### Disk layout
+
+| GPT partition | Size | Format | Mount |
+| --- | --- | --- | --- |
+| 1 — EFI System Partition (ESP) | 2 GiB | FAT32 | `/efi` |
+| 2 — Root | Remaining space | LUKS2 → `/dev/mapper/cryptroot` → Btrfs | `/` |
+
+The ESP uses `fmask=0137,dmask=0027,nodev,nosuid,noexec`. All Btrfs mounts
+use `noatime,compress=zstd:3`. The default Btrfs subvolume is the top level
+(ID 5); the system explicitly mounts `subvol=@` as root.
+
+### Btrfs subvolumes
+
+Only `@` is rolled back by Snapper. It includes `/var/lib/pacman` and
+`/etc/shadow`. The last column applies to **rescue reinstall**, not snapshot
+restoration. **Recreate** deletes the previous contents, including child subvolumes.
+
+| Subvolume | Mount | Extra mount options | Reinstall |
+| --- | --- | --- | --- |
+| `@` | `/` | — | Retire and recreate |
+| `@snapshots` | `/.snapshots` | `nodev,nosuid,noexec` | Recreate |
+| `@home` | `/home` | `nodev,nosuid` | Prompt |
+| `@root` | `/root` | `nodev,nosuid` | Recreate |
+| `@var_log` | `/var/log` | `nodev,nosuid,noexec` | Recreate |
+| `@var_cache` | `/var/cache` | `nodev,nosuid,noexec` | Recreate |
+| `@var_tmp` | `/var/tmp` | `nodev,nosuid` | Recreate |
+| `@docker` | `/var/lib/docker` | — | Recreate |
+| `@containerd` | `/var/lib/containerd` | — | Recreate |
+| `@containers` | `/var/lib/containers` | — | Recreate |
+| `@machines` | `/var/lib/machines` | — | Recreate |
+| `@portables` | `/var/lib/portables` | — | Recreate |
+| `@flatpak` | `/var/lib/flatpak` | — | Recreate |
+| `@libvirt` | `/var/lib/libvirt` | — | Recreate |
+| `@sbctl` | `/var/lib/sbctl` | `nodev,nosuid,noexec` | Preserve |
+| `@iwd` | `/var/lib/iwd` | `nodev,nosuid,noexec` | Preserve |
+| `@tailscale` | `/var/lib/tailscale` | `nodev,nosuid,noexec` | Preserve |
+| `@netbird` | `/var/lib/netbird` | `nodev,nosuid,noexec` | Preserve |
+| `@srv` | `/srv` | `nodev,nosuid` | Recreate |
+
+### Boot and security
+
+`systemd-boot` discovers Type #2 UKIs in `/efi/EFI/Linux/` (10-second menu, editor disabled).
+Installation and reinstallation replace firmware entries by label (`arch-linux`,
+`arch-rescue`, `Linux Boot Manager`), not by disk, and create **Linux Boot Manager**.
+
+| Path | Purpose |
+| --- | --- |
+| `/efi/EFI/systemd/systemd-bootx64.efi` | Signed boot manager |
+| `/efi/EFI/BOOT/BOOTX64.EFI` | Fallback boot manager |
+| `/efi/loader/loader.conf` | Menu settings |
+| `/etc/cmdline.d/`, `/etc/crypttab` | Kernel arguments and early root unlock |
+| `/etc/mkinitcpio.conf`, `/etc/mkinitcpio.d/linux.preset` | Normal UKI build |
+
+`sbctl` signs both UKIs and the systemd-boot source. The `sbctl` mkinitcpio hook
+signs subsequent desktop UKI rebuilds. The installer signs the fwupd EFI executable
+when present and sets `DisableShimForSecureBoot=true`.
+
+The desktop enables `lockdown=integrity`, AppArmor, auditd and kernel hardening.
+Swap uses zstd-compressed zram (half of RAM, capped at 4 GiB). Suspend and
+hibernation are disabled through systemd.
+
+### Networking and firewall
+
+`iwd` handles Wi-Fi, `systemd-networkd` configures interfaces and
+`systemd-resolved` handles DNS. Ethernet has route metric 10, Wi-Fi 20.
+The generic profiles use Quad9 and Cloudflare with opportunistic DNS-over-TLS.
+
+Networkd uses the first matching file. `25-wireless.network` intentionally masks
+`30-wireless.network`. Swap their priorities for DHCP DNS without TLS on the listed SSIDs.
+
+Run `firewall-profile` to switch persistent nftables profiles. All drop forwarded traffic.
+
+| Profile | Policy |
+| --- | --- |
+| `drop` (default) | Allow outbound traffic, loopback, tracked replies and essential network control traffic. Drop other inbound traffic. |
+| `general` | As `drop`, plus rate-limited ping, IGMP and mDNS on Ethernet-type interfaces. |
+| `blackout` | Block IPv4 and IPv6 traffic except loopback. |
+
+### Desktop session
+
+The installer creates a Bash user in `users` and `wheel` and locks the installed
+root password. An existing account name causes `useradd` to fail.
+
+On TTY1, `~/.bash_profile` starts Niri instead of sourcing `~/.bashrc`. Niri starts
+Noctalia and Udiskie. Use `Mod+Shift+Return` for Foot, `Mod+Shift+I` for Impala
+and `Mod+Shift+/` for shortcuts. Umbriel is also installed.
+
+## Customization
+
+All `packages/*.conf` files are included. Use one package per line; blank
+lines and comments starting with `#` are ignored. The base system also installs
+both CPU microcode packages. Pacman uses 10 parallel downloads. `snap-pac` is
+installed after Snapper is configured.
+
+| Manifest | Purpose |
+| --- | --- |
+| `base.conf` | System utilities, security, networking and backup |
+| `base-cli.conf` | Command-line and development tools |
+| `desktop-base.conf` | Applications, audio, fonts and firmware tools |
+| `desktop-custom.conf` | Compositors, Noctalia and session tools |
+| `desktop-drivers.conf` | Intel and AMD graphics drivers |
+
+Each system overlay mirrors the target filesystem. For example,
+`settings/network/usr/local/sbin/firewall-profile` installs as `/usr/local/sbin/firewall-profile`.
+Commands under `/usr/local/bin` and `/usr/local/sbin` always get mode `0755`.
+
+- `settings/optional/` contains the Bluetooth and Thunderbolt module blocks selected during installation.
+- `settings/user/` supplies `~/.config/niri/config.kdl` and `~/.config/umbriel/config.toml` only when absent. Existing files and symlinks are kept.
+- **`~/.bash_profile` is always replaced**, even when reinstalling with `@home` preserved.
+
+## FIDO2 key management
+
+### Enroll a backup key
+
+Run `sudo cryptsetup status cryptroot`. Use the partition on the `device:` line,
+not `/dev/mapper/cryptroot`. Connect only the backup key, with a PIN configured
+and support for `hmac-secret` and EdDSA.
 
 ```bash
-install-arch
+luks_device=/dev/ROOT_PARTITION  # replace with the device path, e.g. /dev/nvme0n1p2
+sudo systemd-cryptenroll "$luks_device" \
+    --fido2-device=auto \
+    --fido2-with-client-pin=yes \
+    --fido2-with-user-presence=yes \
+    --fido2-credential-algorithm=eddsa
+sudo systemd-cryptenroll "$luks_device"
 ```
 
-The selected target disk is destroyed. Read every prompt carefully.
+Enter the retained LUKS passphrase when prompted. Confirm two `fido2` slots
+and the `password` slot. Boot once with only the backup key, then once with
+only the original. Verify each unlocks the disk with its PIN and touch.
 
-The installer checks internet access before disk work starts. If offline, it displays numbered `iwctl` instructions and returns to the shell. Connect using the steps below, then run `install-arch` again to re-check internet access and continue. For Ethernet, plug in the cable and run `install-arch` again.
+### Optional: remove the password fallback
 
-1. Run `iwctl` from the live shell.
-2. Run `device list`. Replace `wlan0` in the following commands with your wireless device.
-3. Run `station wlan0 scan`.
-4. Run `station wlan0 get-networks`.
-5. Run `station wlan0 connect "Your Wi-Fi name"`, using your network name. Enter the Wi-Fi password when prompted.
-6. Run `exit` to leave iwctl.
-7. Wait a few seconds, then run `install-arch` again.
-
-The installation ISO and rescue image use `iwctl` from the `iwd` package. The installed desktop system includes `impala`. Wi-Fi credentials from the live environment are not copied into the installed system; configure Wi-Fi after installation.
-
-Fixed security policy:
-
-- LUKS root encryption is always enabled.
-- Secure Boot setup is always required.
-- Kernel lockdown is always enabled with `lockdown=integrity`.
-
-Installer prompts:
-
-- LUKS unlock method: FIDO2 + PIN or passphrase-only.
-- Disable Bluetooth: yes/no.
-- Disable Thunderbolt: yes/no.
-- Hostname.
-- Timezone.
-- User account and password.
-- Target disk.
-- Optional whole-device `blkdiscard` for SSD/NVMe devices. This is destructive but not guaranteed secure erasure.
-
-LUKS unlock behavior:
-
-- Passphrase-only installs keep the passphrase unlock method.
-- FIDO2 + PIN installs retain the initial LUKS passphrase alongside the enrolled token. When enrollment asks for the existing LUKS passphrase, enter the install user's password. Either that passphrase or the YubiKey and its PIN can unlock the drive afterwards. Changing the account password later does not change the LUKS passphrase. See [Add a Backup FIDO2 Key](#add-a-backup-fido2-key) to enroll a second key using one USB port, test both keys, and optionally remove the password fallback.
-
-Secure Boot requirement:
-
-- Firmware must be in Secure Boot Setup Mode before running the installer.
-- If Setup Mode is not enabled, the installer stops before destructive disk work.
-- Some firmware leaves `KEK` and `db` in place even in Setup Mode. Immediately before enrollment, the installer rechecks Setup Mode and temporarily clears the Linux immutable flag on just those variables if needed. It restores the flags even if `sbctl` fails.
-
-Disk layout:
-
-```text
-Partition  Size       Type          Filesystem          Mount
-1          2 GiB      EFI System    FAT32               /efi
-2          remainder  Linux root    LUKS+Btrfs          /
-```
-
-The installer recreates the ESP with:
+**Test both keys separately first.** Recheck `sudo cryptsetup status cryptroot`
+after reboot. Removing **all** password slots makes a working key and PIN
+mandatory even in rescue unless another recovery method is enrolled.
 
 ```bash
-mkfs.fat -F 32 -n EFI
+luks_device=/dev/ROOT_PARTITION  # replace with the verified partition
+sudo systemd-cryptenroll "$luks_device" --wipe-slot=password
+sudo systemd-cryptenroll "$luks_device"
 ```
 
-Btrfs subvolumes:
+LUKS header changes survive rollback and do not require a UKI rebuild.
 
-```text
-Subvolume     Mount                    Extra mount options
-@             /                        none
-@snapshots    /.snapshots              nodev,nosuid,noexec
-@home         /home                    nodev,nosuid
-@root         /root                    nodev,nosuid
-@var_log      /var/log                 nodev,nosuid,noexec
-@var_cache    /var/cache               nodev,nosuid,noexec
-@var_tmp      /var/tmp                 nodev,nosuid
-@docker       /var/lib/docker          none
-@containerd   /var/lib/containerd      none
-@containers   /var/lib/containers      none
-@machines     /var/lib/machines        none
-@portables    /var/lib/portables       none
-@flatpak      /var/lib/flatpak         none
-@libvirt      /var/lib/libvirt         none
-@sbctl        /var/lib/sbctl           nodev,nosuid,noexec
-@iwd          /var/lib/iwd             nodev,nosuid,noexec
-@tailscale    /var/lib/tailscale       nodev,nosuid,noexec
-@netbird      /var/lib/netbird         nodev,nosuid,noexec
-@srv          /srv                     nodev,nosuid
-```
-
-All Btrfs mounts use `noatime,compress=zstd:3`. The ESP is mounted at `/efi` with `fmask=0137,dmask=0027,nodev,nosuid,noexec`. Container, VM, machine, portable service, and Flatpak storage keep the base Btrfs options only for runtime compatibility.
-
-Only `@` is managed by Snapper. `/var/lib/pacman` remains inside `@`, so package database changes are part of root rollback.
-
-The Docker/container subvolumes are created even though Docker packages are not installed by this installer. They make the storage boundary explicit: future container images, layers, and writable state under `/var/lib/docker`, `/var/lib/containerd`, and `/var/lib/containers` stay outside root snapshots.
-
-The `@machines` and `@portables` subvolumes prevent systemd-tmpfiles from creating nested subvolumes inside `@` at `/var/lib/machines` and `/var/lib/portables`.
-
-Installed boot files:
-
-```text
-/efi/EFI/systemd/systemd-bootx64.efi
-/efi/EFI/BOOT/BOOTX64.EFI
-/efi/EFI/Linux/arch-linux.efi
-/efi/EFI/Linux/arch-rescue.efi
-/efi/loader/loader.conf
-```
-
-Installed firmware boot entry:
-
-```text
-Linux Boot Manager
-```
-
-The `systemd-boot` menu defaults to `arch-linux.efi` and shows for 10 seconds so `arch-rescue.efi` stays one keypress away. To boot the rescue environment once from a running system, without changing the persistent default:
-
-```bash
-systemctl reboot --boot-loader-entry=arch-rescue.efi
-```
-
-Package customization:
-
-```text
-packages/base.conf                  base CLI, network, security, backup, utility packages
-packages/desktop-base.conf          desktop common packages, fonts, audio, browser, firmware tools
-packages/desktop-custom.conf        compositor/session/window-manager packages
-packages/desktop-drivers.conf       Intel and AMD GPU packages, always installed
-```
-
-Every `packages/*.conf` file is installed; add a file to add a group. Each file is plain text, one package per line. Blank lines and lines beginning with `#` are ignored. Package names are validated before destructive disk work starts. Both `intel-ucode` and `amd-ucode` are installed with the base system; the initramfs embeds only the one that matches the CPU.
-
-Settings customization:
-
-```text
-settings/access/       sudo and polkit policy
-settings/boot/         kernel command line, mkinitcpio config, UKI preset
-settings/hardware/     Wi-Fi and fwupd configuration
-settings/network/      networkd, resolved, iwd, nftables, and network sysctls
-settings/power/        sleep and zram policy
-settings/security/     AppArmor, coredumps, kernel sysctls, and module policy
-settings/optional/     files installed only when a prompt asks for them (Bluetooth and Thunderbolt blocks)
-settings/user/         home-relative niri and mango configuration defaults and .bash_profile
-```
-
-Each system `settings/<subsystem>/` directory is a partial root filesystem. For example:
-
-```text
-settings/network/usr/local/sbin/firewall-profile
-```
-
-installs to:
-
-```text
-/usr/local/sbin/firewall-profile
-```
-
-`settings/user/` is relative to the selected user's home directory. After creating
-the account, the installer copies `.config/niri/config.kdl` and
-`.config/mango/config.conf` into `/home/<username>/`, with user ownership and
-permissions of `0644` for files and `0755` for newly created directories.
-Existing configuration files and symlinks are kept, including during rescue
-reinstallation with a preserved home directory.
-
-The installer also writes `.bash_profile`, which adds `~/.local/bin` to `PATH`,
-starts the niri session after a login on the first console, and loads
-`~/.bashrc`. Unlike the configuration files, it always replaces an existing
-`.bash_profile`, including during rescue reinstallation with a preserved home
-directory.
-
-### Add a Backup FIDO2 Key
-
-After a FIDO2 installation, use the retained LUKS passphrase to enroll a backup key. Only the backup key needs to be connected during enrollment; the original key remains enrolled.
-
-1. Identify the encrypted root partition:
-
-   ```bash
-   sudo cryptsetup status cryptroot
-   ```
-
-   Use the partition shown on the `device:` line, not `/dev/mapper/cryptroot`. Set a variable to that path for the commands below; `/dev/nvme0n1p2` is an example that must be replaced with your actual partition:
-
-   ```bash
-   luks_device=/dev/nvme0n1p2
-   ```
-
-2. Disconnect the original YubiKey and connect only the backup. The backup must support FIDO2 `hmac-secret` and the `eddsa` credential algorithm used by the installer, and have a FIDO2 PIN configured.
-
-3. Enroll the backup without removing the password fallback:
-
-   ```bash
-   sudo systemd-cryptenroll "$luks_device" \
-       --fido2-device=auto \
-       --fido2-with-client-pin=yes \
-       --fido2-with-user-presence=yes \
-       --fido2-credential-algorithm=eddsa
-   ```
-
-   When asked for the current disk passphrase, enter the retained LUKS passphrase (the account password chosen during installation, unless the LUKS passphrase was changed separately). Follow the backup key's PIN and touch prompts.
-
-4. List the enrolled slots:
-
-   ```bash
-   sudo systemd-cryptenroll "$luks_device"
-   ```
-
-   There should now be two `fido2` slots plus the retained `password` slot.
-
-5. Reboot with only the backup key connected and verify that its PIN and touch unlock the drive. Then test another boot with only the original key connected. Keep the password fallback until both keys have been tested independently.
-
-6. Optionally remove the password fallback after both boot tests succeed. In the new shell after reboot, set `luks_device` to the actual encrypted partition again, then run:
-
-   ```bash
-   sudo systemd-cryptenroll "$luks_device" --wipe-slot=password
-   sudo systemd-cryptenroll "$luks_device"
-   ```
-
-   This removes all traditional LUKS password slots, leaving both FIDO2 enrollments intact. It does not change the user-account password. Without another enrolled recovery method, either YubiKey and its PIN is then required to unlock the drive, including from rescue.
-
-The enrollments are stored in the LUKS header, outside Btrfs snapshots. Adding the backup or removing the password fallback does not require rebuilding or re-signing the UKI, and restoring a root snapshot does not undo these enrollment changes.
-
-### Firewall
-
-The installer enables `nftables.service` with the `drop` profile. It permits
-outbound connections and required network control traffic while dropping new
-inbound connections and all forwarding. The rules replace only the
-installer-owned `inet workstation` table so independently managed tables,
-including Tailscale's, are preserved.
-
-Switch persistent profiles with:
-
-```bash
-firewall-profile
-```
-
-Available profiles:
-
-```text
-blackout  block all local IPv4 and IPv6 networking except loopback
-drop      default workstation policy installed by the installer
-general   add physical-LAN ping, multicast membership, and mDNS discovery
-```
-
-The `general` profile only permits discovery traffic. It does not install or
-configure printing software and does not open an inbound IPP/CUPS port.
-
-## 3. Rollback
-
-`snap-pac` takes a Snapper pre/post snapshot pair around every pacman transaction. There are two ways to go back:
-
-- **Undo one transaction from the running system** with `snapper undochange`, described here.
-- **Replace the whole root with a snapshot** from the rescue environment. See [Choose Root Replacement](#choose-root-replacement). Use this when the system does not boot or when more than one transaction needs to go.
-
-To undo a transaction, list the pairs, reverse the one you want, and rebuild the UKI:
-
-```bash
-sudo snapper -c root list --type pre-post
-sudo snapper -c root undochange PRE..POST
-sudo mkinitcpio -P
-sudo systemctl reboot
-```
-
-`mkinitcpio -P` rebuilds the UKI from the reverted files, and the `sbctl` mkinitcpio hook signs it. Reboot before continuing to use the system so the running kernel and userspace match the reverted files. If pacman afterwards reports a stale lock and no pacman process is running, remove `/var/lib/pacman/db.lck`.
-
-This is a file-level reversal, not a pacman-managed downgrade. `snapper undochange` reverses the filesystem difference recorded by the pair. It does not run package downgrade transactions or resolve package dependencies. Only files in the root Snapper configuration are affected; sibling subvolumes such as `@home`, `@var_log`, `@sbctl`, and the ESP are not rolled back. `/var/lib/pacman` is inside `@`, so its database changes are included.
+## Snapshots and rollback
 
 ### Installation baseline
 
-After boot signing and DNS setup, before unmounting the target, the installer creates a single read-only snapshot of `@` with no cleanup algorithm. Find it with `sudo snapper -c root list` or in `rescue-root` under **Restore root from snapshot**. Select by description, not number: installing `snap-pac` can create an earlier snapshot before configuration is complete.
+After signing and DNS setup, the installer takes a read-only snapshot of `@`.
+Select it by description, not number: `snap-pac` may have created an earlier snapshot.
 
-- `Arch Linux - Initial installation` — fresh install.
-- `Arch Linux - Reinstallation` — rescue reinstall. Reinstall recreates `@snapshots`, so this replaces the previous snapshot history.
+- `Arch Linux - Initial installation` — fresh install
+- `Arch Linux - Reinstallation` — rescue reinstall
 
-The baseline captures the configured OS before its first boot, not a boot-tested system or a disk backup. Restoring it reverts packages and account passwords in `/etc/shadow`, but not `@home`, other sibling subvolumes, or LUKS credentials. Rescue rebuilds and signs the normal UKI on the ESP. Update an old system after restoring it.
+This is a pre-boot baseline, not an external backup. Restoring it reverts packages
+and login password hashes, not LUKS credentials. Update an old baseline after restoring it.
 
-### Snapshot retention
+### Manage snapshots
 
-Snapper configuration created by the installer:
-
-```text
-TIMELINE_CREATE=no
-TIMELINE_CLEANUP=no
-NUMBER_CLEANUP=no
-EMPTY_PRE_POST_CLEANUP=no
-```
-
-All snapshots are retained until you manually delete them.
-
-Delete one snapshot:
+`snap-pac` creates pre/post pairs for package transactions. Timeline snapshots
+and scheduled cleanup are disabled. Snapshots remain until manually deleted
+or until reinstall recreates `@snapshots`.
 
 ```bash
-sudo snapper -c root delete SNAPSHOT_NUMBER
+sudo snapper -c root list
+sudo snapper -c root list --type pre-post
 ```
 
-Delete a pre/post pair:
+To delete a single snapshot or a pair, substitute numbers from the list:
 
 ```bash
-sudo snapper -c root delete PRE_NUMBER POST_NUMBER
+sudo snapper -c root delete NUMBER
+sudo snapper -c root delete PRE POST
 ```
 
-## 4. Rescue
+### Undo a package transaction
 
-Use rescue when the installed system cannot boot normally or needs root filesystem repair from outside the running system.
-
-If the installed system still boots and one pacman transaction caused the problem, prefer `snapper undochange` first (see [Rollback](#3-rollback)). It is narrower: it reverts a single pre/post pair from inside the running system.
-
-Use `rescue-root` when you need an offline repair environment or when the running system is too broken to trust.
-
-Rescue still requires a valid LUKS unlock method. It cannot bypass encryption. Passphrase-only installations can use their LUKS passphrase. FIDO2 installations can use an enrolled key and its PIN or the retained initial LUKS passphrase, unless you removed that password slot yourself after installation. Enroll and test backup unlock methods before you need rescue.
-
-Installed rescue UKI entry points:
-
-```text
-systemd-boot menu -> Arch Rescue
-one-shot from a running system -> systemctl reboot --boot-loader-entry=arch-rescue.efi
-```
-
-Both installed entry points load the rescue UKI from:
-
-```text
-/efi/EFI/Linux/arch-rescue.efi
-```
-
-At its login prompt, log in as `root` with the rescue root password chosen when `sudo ./iso/build.sh` created the installer ISO, then run:
+For a recent transaction on a bootable system, review the changes first.
+Replace `PRE` and `POST` with the matching snapshot numbers.
 
 ```bash
-rescue-root
+sudo snapper -c root status PRE..POST
+sudo snapper -c root undochange PRE..POST
+sudo mkinitcpio -P
+sudo sbctl verify
 ```
 
-If the installed rescue UKI or ESP is unavailable, boot the generated custom ISO instead. The ISO boots its own Arch live environment; it does not load the target system's `/efi/EFI/Linux/arch-rescue.efi`. From the live shell, run `rescue-root`.
+This reverses file changes, including the pacman database, without resolving
+dependencies. Run `sudo systemctl reboot` after a successful rebuild and verification.
+Remove a stale `/var/lib/pacman/db.lck` only if no pacman process is running.
 
-For Wi-Fi, follow the numbered `iwctl` connection instructions shown at login (also listed in [Install](#2-install)), then run `rescue-root`. If the reinstall action detects no internet access, it displays the same instructions and returns to the shell; connect, then run `rescue-root` and select the action again.
+## Recovery
 
-Both the on-disk rescue environment and custom ISO provide `rescue-root`, a guided Bash command with three actions:
-
-```text
-Repair installed system
-Restore root from snapshot
-Reinstall OS preserving selected state
-```
-
-It assumes the disk layout created by this installer:
-
-```text
-partition 1 -> ESP
-partition 2 -> LUKS+Btrfs root
-```
-
-After selecting the disk, choose either FIDO2 key unlock or passphrase/recovery-key unlock for a retained or separately enrolled credential.
-
-It refuses to continue if `/mnt` is already mounted or `/dev/mapper/cryptroot` already exists, because that usually means a previous rescue attempt was not cleaned up.
-
-### Choose Manual Repair
-
-Choose manual repair when you need to inspect or fix a specific problem and you do not want to replace the whole root subvolume.
-
-Good uses for manual repair:
-
-- Fix a bad config file.
-- Inspect logs from the broken system.
-- Rebuild the installed UKI manually.
-- Reinstall or remove packages from a chroot.
-- Fix `/etc/fstab`, `/etc/crypttab`, or `/etc/cmdline.d/*`.
-- Fix Secure Boot signatures with `sbctl`.
-- Copy files off the system before doing anything more destructive.
-
-Do not choose manual repair if your actual goal is to return the entire root filesystem to a known-good Snapper snapshot. Use root replacement for that.
-
-Manual repair does this:
-
-1. Select the installed disk.
-2. Treat partition 1 as the ESP and partition 2 as root.
-3. Unlock LUKS.
-4. Mount the installed `@` root subvolume at `/mnt`.
-5. Mount the ESP at `/mnt/efi` when `/mnt/efi` exists.
-6. Attempt to mount the preserved `@sbctl` subvolume at `/mnt/var/lib/sbctl`.
-7. Print chroot and cleanup instructions.
-
-It mounts the root read-write and does not automatically enter the chroot. You choose when to enter it.
-
-If `rescue-root` warns that the ESP or `@sbctl` could not be mounted, do not rebuild or sign UKIs until the mount problem is corrected. The installed Secure Boot keys are stored in `@sbctl`, outside the root snapshot.
-
-Enter the installed system:
-
-```bash
-arch-chroot /mnt
-```
-
-Inside the chroot, mount the remaining fstab entries if needed:
-
-```bash
-mount -a
-```
-
-Common commands inside the chroot:
-
-```bash
-mkinitcpio -P
-sbctl sign -s /efi/EFI/Linux/arch-linux.efi
-sbctl sign -s /efi/EFI/Linux/arch-rescue.efi
-sbctl verify
-```
-
-When finished, exit the chroot and unmount manually:
-
-```bash
-exit
-umount -R /mnt
-```
-
-Close LUKS after unmounting:
-
-```bash
-cryptsetup close cryptroot
-```
-
-### Choose Root Replacement
-
-Choose root replacement when the installed system is badly broken and you want to replace the current `@` root subvolume with a previous Snapper snapshot.
-
-Good uses for root replacement:
-
-- A system update made the machine unbootable.
-- A configuration change broke early boot or login.
-- `snapper undochange` is unavailable because the system does not boot.
-- You want the entire root filesystem back at the selected snapshot state.
-
-Do not choose root replacement for a small targeted fix. Use manual repair when you only need to edit a file, rebuild UKIs, inspect logs, or copy data.
-
-Root replacement affects the `@` subvolume only. It does not roll back sibling subvolumes such as `@home`, `@iwd`, `@sbctl`, `@tailscale`, `@netbird`, `@portables`, `@flatpak`, or `@libvirt`.
-
-`rescue-root` lists every snapshot directory and description; it does not restrict the menu to pacman snapshots or identify the correct member of a pair for you. To reverse a failed `snap-pac` transaction, select the `pre` snapshot created immediately before that transaction, normally the lower-numbered member of its pre/post pair. The matching `post` snapshot represents the state after the transaction and normally reproduces the bad state. If the description and numbers do not make the intended state clear, cancel and inspect the snapshots before replacing `@`.
-
-The selected snapshot must be able to rebuild its own boot image: it needs the `/efi` and `/var/lib/sbctl` mount-point directories and working `mkinitcpio` and `sbctl` commands, and the preserved `@sbctl` subvolume must contain the Secure Boot keys. If any of that is missing, the UKI rebuild fails and `rescue-root` stops before changing `@`.
-
-Root replacement does this:
-
-1. Select the installed disk.
-2. Treat partition 1 as the ESP and partition 2 as root.
-3. Unlock LUKS.
-4. Mount the Btrfs top-level volume at `/mnt`.
-5. List snapshots from `@snapshots`.
-6. Ask which snapshot should become the new `@`.
-7. Create a writable replacement root named `@new-<timestamp>` from the snapshot.
-8. Mount the ESP and `@sbctl` inside the replacement, rebuild the UKI with `mkinitcpio -P`, and sign it.
-9. Rename the current `@` to `@old-<timestamp>`, then rename the replacement to `@`.
-10. Unmount everything and close LUKS.
-11. Offer to reboot.
-
-The selected source snapshot remains under `@snapshots`; root replacement does not delete it. After success, reboot to start the restored root and rebuilt UKI, then verify the system before deleting either the source snapshot or retained old root.
-
-If the UKI rebuild fails, the replacement is deleted and `@` is left as it was. The rebuild may already have overwritten the UKI on the ESP, so the installed system might not boot until a UKI is rebuilt successfully. Stay in rescue and run `rescue-root` again: choose another snapshot, or choose **Repair installed system** and run `mkinitcpio -P` inside the chroot to rebuild the UKI for the current root.
-
-The old root is intentionally kept:
-
-```text
-@old-<timestamp>
-```
-
-This gives you a manual fallback if the selected snapshot was wrong. Delete `@old-<timestamp>` only after confirming the restored system boots and contains what you expect.
-
-To delete the old root later, boot a working system or rescue environment, mount the Btrfs top-level volume, delete the old root, then unmount:
-
-```bash
-mount -o subvolid=5 ROOT_DEVICE /mnt
-btrfs subvolume delete /mnt/@old-<timestamp>
-umount /mnt
-```
-
-For installations created by this installer, replace `ROOT_DEVICE` with the unlocked root device `/dev/mapper/cryptroot`.
-
-### Choose Reinstall
-
-Choose `Reinstall OS preserving selected state` when the operating system is beyond repair or beyond trust but the disk, encryption, and Secure Boot setup are intact. It rebuilds a fresh OS in place without repartitioning, without touching the LUKS container, and without firmware Secure Boot Setup Mode — the preserved `@sbctl` keys sign the new boot files.
-
-Prefer the narrower tools when they fit: `snapper undochange` for one bad pacman transaction, root replacement for restoring a known-good snapshot, a full fresh install when the disk layout or encryption itself should change or the machine changes hands.
-
-These subvolumes always survive reinstall:
-
-```text
-@sbctl @iwd @tailscale @netbird
-```
-
-`@home` is preserved by default. You may instead choose to erase it; that choice requires typing `ERASE` at its own confirmation and there is no retained copy — a chosen wipe means the data is actually gone. Every other subvolume (`@snapshots`, `@root`, `@var_log`, `@var_cache`, `@var_tmp`, container/VM storage, `@srv`) is deleted and recreated empty; previous Snapper snapshots are gone after reinstall. The current `@` is not deleted: it is renamed to `@old-reinstall-<timestamp>` and retained until you verify the reinstalled system, so a mid-reinstall failure (network loss during pacstrap, mirror outage) leaves the previous root intact and re-running the action is safe.
-
-Reinstall does this:
-
-1. Print the embedded payload version. The packages and settings used for reinstall are frozen into the rescue image at ISO build time; rebuilding the ISO refreshes them. Reinstalling from an old rescue image is a conscious choice.
-2. Select the installed disk, treat partition 1 as ESP and partition 2 as LUKS root, and unlock it.
-3. Verify the installer layout fingerprint: `@`, `@home`, and every always-preserved subvolume must exist, `@sbctl` must contain key material, and the ESP must mount. Anything else is not an installer-created system and the action refuses. Because the current root is retained, at least 16 GiB must be free on the Btrfs filesystem.
-4. Check network reachability, refresh `archlinux-keyring` in the rescue environment, and validate all package names — all before anything destructive.
-5. Ask the same questions as the fresh installer: Bluetooth/Thunderbolt toggles, hostname, timezone, username, and password. The LUKS boot unlock method is detected from the LUKS2 header (a `systemd-fido2` token, otherwise passphrase), never freely chosen: a wrong `crypttab` on a token-only system is unbootable. A disk that carries only a TPM2 enrollment is refused. No tokens are enrolled or wiped.
-6. Show the effective preserve and recreate sets and the detected boot unlock method, and require confirmation.
-7. Retire `@`, delete and recreate the recreate set (child subvolumes first), and mount the full target layout.
-8. Run `pacstrap` with the payload package selection, generate `fstab`, and regenerate the target configuration with the same code as the fresh installer, including Snapper with deferred `snap-pac`.
-9. Sign systemd-boot, the new UKI, the existing on-ESP rescue UKI, and `fwupd` with the preserved `@sbctl` keys, and recreate the `Linux Boot Manager` firmware entry.
-10. Finalize DNS and create the `Arch Linux - Reinstallation` [baseline snapshot](#installation-baseline).
-11. Unmount, close LUKS, and offer to reboot.
-
-The user account is recreated first, so it gets UID/GID 1000 like the fresh installer; with `@home` preserved, existing file ownership stays correct and ownership is verified after creation. SSH host keys are regenerated by the reinstall, so remote clients will show host-key-changed warnings on first connect; this is expected, not an attack.
-
-If a reinstall fails partway, the installed system does not boot until a reinstall completes, because `@` is the unfinished new root. Run the action again once the cause (usually the network) is fixed. To go back to the previous root instead, put it back by hand from the rescue shell and rebuild its UKI:
-
-```bash
-cryptsetup open /dev/ROOT_PARTITION cryptroot   # if rescue-root closed it
-mount -o subvolid=5 /dev/mapper/cryptroot /mnt
-btrfs subvolume delete /mnt/@
-mv /mnt/@old-reinstall-<timestamp> /mnt/@
-umount /mnt
-cryptsetup close cryptroot
-```
-
-Then run `rescue-root`, choose **Repair installed system**, and run `mkinitcpio -P` inside the chroot. The recreated subvolumes stay empty; only `@` and the preserved subvolumes come back.
-
-Delete the retained old root only after verifying the reinstalled system, the same way as `@old-<timestamp>` above:
-
-```bash
-mount -o subvolid=5 /dev/mapper/cryptroot /mnt
-btrfs subvolume delete /mnt/@old-reinstall-<timestamp>
-umount /mnt
-```
-
-## 5. Maintenance
-
-Maintain the installed desktop, installation media, and installed rescue image separately:
-
-| Component | Normal workflow | Suggested timing |
-| --- | --- | --- |
-| Installed desktop | `sudo pacman -Syu` | Regular system updates |
-| Installation ISO / recovery USB | Update the build host, run `sudo ./iso/build.sh`, boot-test, then refresh the USB | About monthly during active use; after installer changes; before a planned installation |
-| Installed rescue UKI | Rebuild and re-sign it from the installed desktop (see below), then boot-test the replacement | Review about every three months; sooner after rescue fixes, relevant kernel/tool fixes, or hardware changes |
-
-These intervals are recommendations, not expiration dates. Retain a tested recovery USB and the previous known-working ISO while validating replacements. A normal desktop package update does not refresh the contents of the installed rescue UKI. Rebuilding the ISO also does not replace the rescue image already installed on a machine.
-
-### Refresh the Installed Rescue Image
-
-Keep a complete checkout of this repository on the installed machine. From the working desktop, while internet access is available:
-
-```bash
-cd "$HOME/arch-install-btrfs"
-git pull --ff-only
-sudo pacman -Syu
-```
-
-If the desktop update requires a reboot, reboot now. Then build the rescue image and install it:
-
-```bash
-sudo ./rescue-uki/build.sh
-sudo sbctl sign -o /efi/EFI/Linux/arch-rescue.efi artifacts/arch-rescue.efi
-```
-
-The builder asks you to choose and confirm the root password for the new rescue environment. Enter the old rescue password again if you want to retain it, or choose a new one. This does not change the desktop password or LUKS unlock credentials.
-
-`sbctl sign -o` signs the freshly built image with this machine's existing keys and writes the signed result over the installed one. No new Secure Boot keys or firmware enrollment are needed. The new image includes updated packages and the checkout's rescue scripts, package lists, and reinstall settings.
-
-The rescue image is not on the normal boot path. If a new image turns out to be bad, the desktop still boots and you can build and sign another one.
-
-### Boot-Test the Replacement
-
-Reboot into rescue when convenient:
+Choose **Arch Rescue** in systemd-boot, or request it for the next boot only:
 
 ```bash
 sudo systemctl reboot --boot-loader-entry=arch-rescue.efi
 ```
 
-1. Log in with the rescue root password selected during the build.
-2. Check `uname -r` and the build identity in `/usr/lib/os-release` (`IMAGE_ID` and `IMAGE_VERSION`).
-3. Confirm your disks are visible. If you rely on Wi-Fi, test connecting with `iwctl`.
-4. Run `rescue-root` and select **Repair installed system** to test unlocking the drive and mounting the installed system. A routine boot test does not require a snapshot rollback or reinstall.
-5. Follow the printed instructions to unmount `/mnt` and close `cryptroot` if it was opened, then reboot to the desktop.
+Log in as `root` with the rescue password, or use the custom ISO's live shell
+if the ESP or rescue UKI is unavailable. Run `rescue-root` with `/mnt` and
+`cryptroot` unused. Choose an action, select the disk and unlock LUKS with
+an enrolled FIDO2 key or a valid passphrase/recovery key.
 
-If the replacement fails its boot test, boot the normal desktop, check out the previous known-good commit of this repository, and build and sign again. Keep a tested recovery USB available until the boot test passes.
+| Menu action | Use when |
+| --- | --- |
+| [Repair installed system](#repair-installed-system) | Inspect files, chroot or rebuild the UKI. |
+| [Restore root from snapshot](#restore-root-from-snapshot) | Replace `@` with a previous snapshot without downloading packages. |
+| [Reinstall OS preserving selected state](#reinstall-os-preserving-selected-state) | Install a fresh OS without repartitioning or re-enrolling keys. Requires internet. |
 
-### Refresh the Installation / Recovery USB
+### Repair installed system
 
-On your Arch build machine, update your checkout and the build host, then build:
+Repair mounts `@` read-write at `/mnt` and attempts to mount the ESP and
+`@sbctl`. It leaves the system mounted. **Do not rebuild or sign UKIs unless
+both mounts are present.** Check from the rescue shell:
 
 ```bash
-git -C "$HOME/arch-install-btrfs" pull --ff-only
-sudo pacman -Syu
-sudo "$HOME/arch-install-btrfs/iso/build.sh"
+findmnt -R /mnt
+arch-chroot /mnt
 ```
 
-Before building, copy any previous known-good ISO you want to retain to a location outside `iso/out/`; the build script clears that directory. Write the replacement ISO to your recovery USB using your usual flashing method, and test UEFI boot, networking, disk visibility, and the rescue repair action before relying on it.
+Inside the chroot, use `mount -a` if you need the other subvolumes. To rebuild
+and verify the normal UKI:
 
-During an actual snapshot rollback, use the tested rescue environment as built. Running `pacman -Syu` inside the live rescue environment only updates that temporary session and does not update the embedded UKI for the next boot. Rebuild and deploy the image from the desktop between recovery sessions instead.
-
-## 6. Reference
-
-Important paths:
-
-```text
-install.bash                                      main installer
-installer-common.bash                             shared installer code, sourced by install.bash and the rescue reinstall action
-ui.bash                                           shared terminal styling (colors, boxes, messages) for install.bash and rescue-root
-iso/build.sh                                      custom ISO build script
-iso/out/                                          generated ISO output, gitignored
-artifacts/arch-rescue.efi                         generated rescue UKI intermediate, removed after successful ISO build
-iso/airootfs/usr/local/bin/install-arch           live ISO installer launcher
-iso/airootfs/usr/local/bin/rescue-root            live ISO rescue launcher
-rescue-uki/                                       mkosi rescue UKI definition
-/usr/local/share/arch-new-install                 reinstall payload inside the rescue UKI (packages, settings, shared code, payload-version)
-/root/arch-new-install                            this repo embedded in the live ISO; doubles as the reinstall payload there
+```bash
+mkinitcpio -P
+sbctl sign -s /efi/EFI/Linux/arch-linux.efi
+sbctl verify
+exit
 ```
 
-Boot-related installed paths:
+Back in the rescue shell, unmount before closing LUKS:
 
-```text
-/etc/cmdline.d/defaults.conf
-/etc/cmdline.d/security.conf
-/etc/cmdline.d/iommu.conf
-/etc/cmdline.d/filesystem.conf     root device, filesystem type, and @ subvolume
-/etc/cmdline.d/lockdown.conf       always installed for lockdown=integrity
-/etc/crypttab                      generated during install for the chosen unlock method
-/etc/mkinitcpio.conf
-/etc/mkinitcpio.d/linux.preset
-/etc/fwupd/fwupd.conf              configured for custom Secure Boot keys
-/efi/EFI/systemd/systemd-bootx64.efi
-/efi/EFI/BOOT/BOOTX64.EFI
-/efi/EFI/Linux/arch-linux.efi
-/efi/EFI/Linux/arch-rescue.efi
-/efi/loader/loader.conf
-/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed   signed source copy used by future systemd-boot updates
+```bash
+umount -R /mnt && cryptsetup close cryptroot
 ```
 
-`iso/build.sh` clears old ISO outputs before each build, then removes the intermediate `artifacts/` directory after a successful build. The new final ISO remains under `iso/out/`.
+### Restore root from snapshot
+
+To undo a failed package transaction, select its **pre** snapshot, not the
+matching post snapshot. Rescue creates a writable `@new-TIMESTAMP`, rebuilds
+and signs its UKI using the ESP and preserved `@sbctl`, then renames the
+current root to `@old-TIMESTAMP` and the replacement to `@`.
+
+The source snapshot is kept; sibling subvolumes are not rolled back. A failed
+UKI rebuild leaves `@` intact but may overwrite the image on the ESP. Stay in
+rescue and try another snapshot or [repair the current root](#repair-installed-system).
+If the final rename fails and `@` is missing, restore the retained root before rebooting.
+
+### Reinstall OS preserving selected state
+
+**Reinstallation deletes all existing Snapper snapshots and every storage area
+marked Recreate in the [subvolume table](#btrfs-subvolumes).** `@home` is
+preserved by default; erasing it requires typing `ERASE` and leaves no copy.
+The retained root cannot recover deleted sibling subvolumes.
+
+- Preflight requires `@`, `@home` and the four preserved Btrfs subvolumes, nonempty regular files `@sbctl/keys/db/db.key` and `@sbctl/keys/db/db.pem`, a mountable ESP and at least 16 GiB free on Btrfs.
+- The image supplies the package **list** and settings from build time. `pacstrap` downloads packages from the repositories. Check the displayed payload revision before confirming.
+- The installer detects FIDO2 from the LUKS header, otherwise uses a passphrase, and refuses a TPM2 enrollment without FIDO2. It leaves the LUKS slots and firmware trust keys intact. Setup Mode is not required.
+- The current `@` becomes `@old-reinstall-TIMESTAMP`. Its replacement is created immediately, then each disposable subvolume is recreated in turn.
+- Use the original username to reuse an existing home. The installer warns on an ownership mismatch and replaces `~/.bash_profile`.
+- The installer signs the new boot files and the existing rescue UKI if present. Reinstall does **not** replace or restore a missing rescue image.
+
+### Interrupted reinstall
+
+For network failures, reconnect and retry. Note the original `@old-reinstall-TIMESTAMP`:
+a retry can retire an incomplete root under another name. If an interruption leaves
+`@` or `@home` missing, preflight will refuse a retry.
+
+In rescue, start with `/mnt` unmounted. Identify the LUKS partition with `lsblk -f`.
+If needed, open it with `cryptsetup open /dev/ROOT_PARTITION cryptroot`, substituting
+the actual device. Mount the top level and check the retained root and sibling subvolumes:
+
+```bash
+mount -o subvolid=5 /dev/mapper/cryptroot /mnt
+btrfs subvolume list -p /mnt
+```
+
+**Verify the original root's exact name before proceeding.** Substitute it below.
+This sets aside an incomplete `@` rather than deleting it. Stop on any error.
+
+```bash
+old=/mnt/@old-reinstall-TIMESTAMP
+btrfs subvolume show "$old" &&
+    { [ ! -e /mnt/@ ] || mv -T /mnt/@ "/mnt/@incomplete-$(date +%Y%m%d-%H%M%S)"; } &&
+    mv -T "$old" /mnt/@
+```
+
+Run `umount /mnt && cryptsetup close cryptroot`, then use [Repair installed system](#repair-installed-system)
+to rebuild the restored root's UKI before rebooting. This cannot recover erased sibling data.
+
+### Remove retained roots
+
+Only after verifying the new system boots and contains what you expect, mount
+the top level on the running desktop with `/mnt` unused:
+
+```bash
+sudo mount -o subvolid=5 /dev/mapper/cryptroot /mnt
+sudo btrfs subvolume list -p /mnt
+```
+
+Delete **only the verified old root**. Replace the example name with the exact
+`@old-TIMESTAMP`, `@old-reinstall-TIMESTAMP` or `@incomplete-TIMESTAMP` name:
+
+```bash
+sudo btrfs subvolume delete /mnt/@old-TIMESTAMP
+sudo umount /mnt
+```
+
+## Maintenance
+
+Update the desktop with `sudo pacman -Syu`. [Rebuild the ISO](#build) after
+installer changes or before a new install. Neither replaces the rescue UKI on the ESP.
+
+To refresh **only the installed rescue UKI**, run from the desired checkout
+on the installed desktop with `/efi` and `/var/lib/sbctl` mounted:
+
+```bash
+sudo ./rescue-uki/build.sh
+sudo sbctl sign -o /efi/EFI/Linux/arch-rescue.efi artifacts/arch-rescue.efi
+sudo sbctl verify
+sudo bootctl list
+```
+
+Keep a tested recovery USB. Boot [Arch Rescue](#recovery) with the new password,
+check `uname -r`, `/usr/lib/os-release` and networking, then use **Repair installed system**
+to test unlocking and mounting. Follow the printed cleanup instructions. Boot-test
+replacement USBs the same way; no restore or reinstall is needed.
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `install.bash` | Fresh installation, disk setup and key enrollment |
+| `installer-common.bash` | Shared Btrfs layout, provisioning, signing and baseline snapshots |
+| `ui.bash` | Shared terminal interface |
+| `iso/build.sh` | Custom ISO builder |
+| `iso/airootfs/usr/local/bin/` | `install-arch` and `rescue-root` |
+| `rescue-uki/` | Standalone mkosi rescue image and builder |
+| `packages/`, `settings/` | Target package manifests and configuration overlays |
+
+The reinstall payload lives at `/root/arch-new-install` on the ISO and
+`/usr/local/share/arch-new-install` inside the rescue UKI.
