@@ -35,6 +35,7 @@ BTRFS_LAYOUT=(
     "@portables   /var/lib/portables   -                    recreate"
     "@flatpak     /var/lib/flatpak     -                    recreate"
     "@libvirt     /var/lib/libvirt     -                    recreate"
+    "@microsandbox /var/lib/microsandbox nodev,nosuid       recreate"
     "@sbctl       /var/lib/sbctl       nodev,nosuid,noexec  keep"
     "@iwd         /var/lib/iwd         nodev,nosuid,noexec  keep"
     "@tailscale   /var/lib/tailscale   nodev,nosuid,noexec  keep"
@@ -164,6 +165,9 @@ install_user_settings() {
 
     user_uid=$(target_chroot id -u "$username")
     user_gid=$(target_chroot id -g "$username")
+
+    # Give the user the mounted subvolume, not its underlying mount point.
+    install -d -m 0700 -o "$user_uid" -g "$user_gid" /mnt/var/lib/microsandbox
 
     for directory in .config .config/niri .config/umbriel; do
         if [[ ! -d "$user_home/$directory" ]]; then

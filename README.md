@@ -125,7 +125,7 @@ systemctl --user --failed
 
 - [ ] Secure Boot enabled, Setup Mode disabled, all expected EFI files signed. **Arch Linux** is the default and **Arch Rescue** is listed.
 - [ ] Lockdown shows `[integrity]`. Audit reports `enabled 2`, `backlog_limit 8192` and `lost 0`.
-- [ ] `cryptroot` is active on LUKS2. All 20 [Btrfs mounts](#btrfs-subvolumes) match the table and all device error counters are zero.
+- [ ] `cryptroot` is active on LUKS2. All 21 [Btrfs mounts](#btrfs-subvolumes) match the table and all device error counters are zero.
 - [ ] Snapper lists `root` and `home`. The correct [installation baseline](#installation-baseline) exists under `root`. Home has `TIMELINE_CREATE=no`; only `0` (current) is expected before the first manual snapshot.
 - [ ] Scrub and TRIM have upcoming runs. The `inet workstation` chain policies are `drop` for input and forwarding, `accept` for output. Both failed-unit lists are empty.
 
@@ -167,11 +167,25 @@ restoration. **Recreate** deletes the previous contents, including child subvolu
 | `@portables` | `/var/lib/portables` | — | Recreate |
 | `@flatpak` | `/var/lib/flatpak` | — | Recreate |
 | `@libvirt` | `/var/lib/libvirt` | — | Recreate |
+| `@microsandbox` | `/var/lib/microsandbox` | `nodev,nosuid` | Recreate |
 | `@sbctl` | `/var/lib/sbctl` | `nodev,nosuid,noexec` | Preserve |
 | `@iwd` | `/var/lib/iwd` | `nodev,nosuid,noexec` | Preserve |
 | `@tailscale` | `/var/lib/tailscale` | `nodev,nosuid,noexec` | Preserve |
 | `@netbird` | `/var/lib/netbird` | `nodev,nosuid,noexec` | Preserve |
 | `@srv` | `/srv` | `nodev,nosuid` | Recreate |
+
+### Microsandbox storage
+
+The installer reserves `/var/lib/microsandbox` for the regular user (mode `0700`).
+Install `msb` separately. The base dotfiles set `MSB_HOME=/var/lib/microsandbox`
+and `MSB_CONFIG_PATH=$XDG_DATA_HOME/microsandbox/config.json` for the CLI and SDKs.
+Check the mount with `findmnt -M /var/lib/microsandbox` and usage with `msb df --verbose`.
+
+Images, sandbox disks, named volumes, snapshots and runtime metadata share one
+subvolume outside both Snapper configurations. **Reinstall erases all of them,
+even when keeping home.** Keep authoritative data in separately backed-up host
+directories and bind-mount it into guests. The subvolume shares the disk's free
+space; it is not a quota.
 
 ### Boot and security
 
