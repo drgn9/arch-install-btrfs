@@ -200,6 +200,11 @@ Installation and reinstallation replace firmware entries by label (`arch-linux`,
 | `/efi/loader/loader.conf` | Menu settings |
 | `/etc/cmdline.d/`, `/etc/crypttab` | Kernel arguments and early root unlock |
 | `/etc/mkinitcpio.conf`, `/etc/mkinitcpio.d/linux.preset` | Normal UKI build |
+| `/etc/mkinitcpio.conf.d/tpm2.conf` | TPM2 device discovery and synchronization in the desktop initramfs |
+
+The TPM2 drop-in lets systemd wait for udev to process the TPM before initializing
+NvPCRs in early boot. It does not enroll the TPM for LUKS unlock or change the
+selected passphrase or FIDO2 policy.
 
 `sbctl` signs both UKIs and the systemd-boot source. The `sbctl` mkinitcpio hook
 signs subsequent desktop UKI rebuilds. The installer signs the fwupd EFI executable
