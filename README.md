@@ -117,6 +117,7 @@ sudo snapper -c home list
 sudo snapper -c home get-config
 
 # Maintenance, firewall and services
+systemctl status greetd
 systemctl list-timers --all btrfs-scrub@-.timer fstrim.timer
 sudo nft list table inet workstation
 systemctl --failed
@@ -236,9 +237,11 @@ Run `firewall-profile` to switch persistent nftables profiles. All drop forwarde
 The installer creates a Bash user in `users` and `wheel` and locks the installed
 root password. An existing account name causes `useradd` to fail.
 
-On TTY1, `~/.bash_profile` starts Niri instead of sourcing `~/.bashrc`. Niri starts
-Noctalia and Udiskie. Use `Mod+Shift+Return` for Foot, `Mod+Shift+I` for Impala
-and `Mod+Shift+/` for shortcuts. Umbriel is also installed.
+Greetd runs on VT1 and uses its built-in `agreety` greeter to start `niri-session`.
+The alternative `agreety --cmd start-umbriel` command is included as a comment in
+`/etc/greetd/config.toml`. Niri starts Noctalia and Udiskie. Use `Mod+Shift+Return`
+for Foot, `Mod+Shift+I` for Impala and `Mod+Shift+/` for shortcuts. Umbriel is also
+installed.
 
 ## Customization
 

@@ -310,7 +310,7 @@ configure_target_system() {
         iwd.service systemd-networkd.service systemd-networkd-wait-online.service \
         systemd-resolved.service systemd-timesyncd.service nftables.service \
         apparmor.service auditd.service tailscaled.service pcscd.service \
-        fstrim.timer btrfs-scrub@-.timer systemd-boot-update.service
+        greetd.service fstrim.timer btrfs-scrub@-.timer systemd-boot-update.service
 
     sed -Ei 's/^#(Color)$/\1\nILoveCandy/;s/^#?(ParallelDownloads).*/\1 = 10/' /mnt/etc/pacman.conf
 
